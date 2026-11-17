@@ -13,7 +13,7 @@ Phase 1 is the part built so far. It covers the fixed data splits and chat promp
 | `evaluate.py` | greedy scoring on validation, or once on test with `--final` |
 | `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, and the `best/` callback |
 | `utils.py` | seeding, config schema checks, logging, versions, and result files |
-| `configs/` | `grpo-sanity.yaml` and `grpo-g8.yaml` |
+| `configs/` | `grpo-sanity.yaml` and `grpo-g8.yaml`, plus `-ga2` copies that split each batch of 32 |
 | `data/splits.json` | the committed split, built once and never regenerated |
 | `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, and scoring |
 | `kaggle/` | the Phase 1 runner for a T4 kernel and its dataset tooling |
@@ -86,6 +86,8 @@ kaggle kernels push -p kaggle
 ```
 
 First the runner unpacks the code into `/kaggle/working/grpo-gsm8k` and installs the pinned versions wherever the image differs. Then it runs pytest, scores the untuned model on validation, and runs the sanity config, stopping there unless mean reward over steps 21 to 30 beats steps 1 to 10 by at least 0.15. After that come the 300-step run with validation every 50 steps and a single test-split score for the untuned model. Scoring GRPO on test waits for Phase 2, so no checkpoint choice ever sees test data. Each stage runs on GPU 0 in its own process, and the kernel always finishes normally so its output is kept. `results/phase1_status.json` records each stage, and `results/t4_hours.json` records the GPU hours.
+
+If the batch-32 sanity run runs out of T4 memory, the runner reruns it with `grpo-sanity-ga2.yaml` and, once that passes, trains `grpo-g8-ga2.yaml` (run id `grpo-g8-ga2-s1`). Those configs compute the loss on 16 completions at a time over 2 accumulation steps, so each optimizer step still sees the same 4 prompts and 32 completions, and the status file names the path that ran.
 
 A session that runs out of time continues in a new version with the earlier output attached as an input. Finished stages are skipped, and the GRPO run resumes from its last checkpoint and reloads `best/score.json`.
 

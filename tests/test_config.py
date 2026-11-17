@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from trl import GRPOConfig
+from trl.trainer.utils import RepeatSampler
 
 from train_grpo import GRPO_FIELDS, REQUIRED_TRAINER_KEYS, SCRIPT_OWNED_KEYS
 from utils import (
@@ -24,6 +26,11 @@ from utils import (
 )
 
 CONFIGS = REPO_ROOT / "configs"
+ALL_CONFIGS = ("grpo-g8.yaml", "grpo-sanity.yaml", "grpo-g8-ga2.yaml", "grpo-sanity-ga2.yaml")
+ACCUMULATED = [
+    ("grpo-g8.yaml", "grpo-g8-ga2.yaml"),
+    ("grpo-sanity.yaml", "grpo-sanity-ga2.yaml"),
+]
 
 
 def check(raw: Any) -> dict[str, Any]:
@@ -42,9 +49,9 @@ def g8() -> dict[str, Any]:
     return copy.deepcopy(load_yaml(CONFIGS / "grpo-g8.yaml"))
 
 
-@pytest.mark.parametrize("name", ["grpo-g8.yaml", "grpo-sanity.yaml"])
+@pytest.mark.parametrize("name", ALL_CONFIGS)
 def test_committed_configs_validate(name: str) -> None:
-    """Both Phase 1 configs pass the schema with bf16 and fp16 explicitly off."""
+    """Every Phase 1 config passes the schema with bf16 and fp16 explicitly off."""
     config = load_config(
         CONFIGS / name,
         trainer_fields=GRPO_FIELDS,
@@ -87,6 +94,68 @@ def test_sanity_config_differs_only_where_it_should() -> None:
     shared = {k: v for k, v in sanity["trainer"].items() if k not in ("max_steps", "save_strategy")}
     expected = {k: v for k, v in main["trainer"].items() if k not in ("max_steps", "save_steps")}
     assert shared == expected
+
+
+@pytest.mark.parametrize(("base", "accumulated"), ACCUMULATED)
+def test_accumulation_configs_change_only_the_batch_split(base: str, accumulated: str) -> None:
+    """The ga2 configs equal their originals except batch 16 with 2 accumulation steps."""
+    original = load_yaml(CONFIGS / base)
+    variant = load_yaml(CONFIGS / accumulated)
+    assert original["trainer"].pop("per_device_train_batch_size") == 32
+    assert variant["trainer"].pop("per_device_train_batch_size") == 16
+    assert variant["trainer"].pop("gradient_accumulation_steps") == 2
+    assert "gradient_accumulation_steps" not in original["trainer"]
+    assert variant == original
+
+
+@pytest.mark.parametrize("name", ALL_CONFIGS)
+def test_every_config_trains_on_32_completions_per_step(name: str, tmp_path: Path) -> None:
+    """TRL turns each config into one generation of 4 prompts x 8 completions per optimizer step."""
+    trainer = load_yaml(CONFIGS / name)["trainer"]
+    args = GRPOConfig(**trainer, output_dir=str(tmp_path), seed=1)
+    per_step = args.per_device_train_batch_size * args.gradient_accumulation_steps * args.world_size
+    assert per_step == 32
+    assert args.generation_batch_size == 32
+    assert args.steps_per_generation == args.gradient_accumulation_steps
+    assert args.generation_batch_size // args.num_generations == 4
+
+
+def prompts_per_step(
+    n_prompts: int, steps: int, per_device: int, accumulation: int
+) -> list[list[int]]:
+    """Prompt indices behind each optimizer step, consumed the way GRPOTrainer consumes its sampler.
+
+    The dataloader batch is one generation batch (per_device x steps_per_generation rows), the
+    sampler repeats each chunk of prompts once per accumulation step, and GRPOTrainer generates on
+    the first batch of every optimizer step and reuses that generation for the rest.
+    """
+    sampler = RepeatSampler(
+        range(n_prompts),
+        mini_repeat_count=8,
+        batch_size=4,
+        repeat_count=accumulation,
+        shuffle=True,
+        seed=1,
+    )
+    loader_batch = per_device * accumulation
+    result: list[list[int]] = []
+    while len(result) < steps:
+        order = list(sampler)  # one epoch
+        batches = [order[i : i + loader_batch] for i in range(0, len(order), loader_batch)]
+        for first in range(0, len(batches), accumulation):
+            window = batches[first : first + accumulation]
+            assert all(batch == window[0] for batch in window), "skipped batches must be repeats"
+            result.append(sorted(set(window[0])))
+    return result[:steps]
+
+
+@pytest.mark.parametrize(("n_prompts", "steps"), [(7173, 300), (16, 30)])
+def test_accumulation_keeps_the_same_prompts_per_step(n_prompts: int, steps: int) -> None:
+    """Same seed, same 4 prompts at every optimizer step, with or without accumulation."""
+    standard = prompts_per_step(n_prompts, steps, per_device=32, accumulation=1)
+    accumulated = prompts_per_step(n_prompts, steps, per_device=16, accumulation=2)
+    assert all(len(prompts) == 4 for prompts in standard)
+    assert standard == accumulated
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,10 @@ The kernel always ends normally so the output survives a failed stage. Read
 grpo-gsm8k/results/phase1_status.json or the end of the log to see what happened. A session that ran
 out of time can continue in a new version with this kernel's earlier output attached as an input.
 Finished stages are then skipped and the GRPO run resumes from its last checkpoint.
+
+If the batch-32 sanity run runs out of GPU memory, the runner switches to the gradient-accumulation
+configs (batch 16, 2 steps, still 32 completions per optimizer step) for the sanity run and the
+300-step run, and records the path it took in phase1_status.json.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
@@ -37,12 +42,10 @@ CODE_MARKERS = ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json"
 SEARCH_DEPTH = 6
 BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 SEED = 1
-SANITY_CONFIG = "configs/grpo-sanity.yaml"
-MAIN_CONFIG = "configs/grpo-g8.yaml"
-SANITY_RUN = f"grpo-sanity-s{SEED}"
-MAIN_RUN = f"grpo-g8-s{SEED}"
 # The spec pins torch 2.11.0 built for CUDA 12.8; this index serves that build.
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+# Exit codes of train_grpo.py
+EXIT_OOM = 2
 EXIT_SANITY_FAIL = 4
 OUTPUT_WARN_GB = 18.0
 
@@ -51,6 +54,33 @@ LOGGER = logging.getLogger("phase1")
 
 class StageError(RuntimeError):
     """A stage failed in a way that makes the later stages pointless."""
+
+
+@dataclass(frozen=True)
+class TrainingPath:
+    """A sanity config and the 300-step config that runs once it passes."""
+
+    name: str
+    sanity_config: str
+    main_config: str
+
+    @property
+    def sanity_run(self) -> str:
+        """Run id of the sanity config: config file name plus seed."""
+        return f"{Path(self.sanity_config).stem}-s{SEED}"
+
+    @property
+    def main_run(self) -> str:
+        """Run id of the 300-step config: config file name plus seed."""
+        return f"{Path(self.main_config).stem}-s{SEED}"
+
+
+STANDARD = TrainingPath("batch-32", "configs/grpo-sanity.yaml", "configs/grpo-g8.yaml")
+# Fallback for a T4 that runs out of memory at batch 32. The loss runs on 16 completions at a time
+# over 2 accumulation steps, and each optimizer step still generates and trains on 32 completions.
+ACCUMULATED = TrainingPath(
+    "batch-16-accumulation-2", "configs/grpo-sanity-ga2.yaml", "configs/grpo-g8-ga2.yaml"
+)
 
 
 class Status:
@@ -316,23 +346,42 @@ def run_untuned_validation(env: dict[str, str], status: Status) -> None:
         raise StageError("untuned validation failed")
 
 
-def run_sanity(env: dict[str, str], status: Status) -> bool:
-    """Run the 30-step sanity config; True when it passes the spec's reward-gain criterion."""
-    verdict_path = REPO / "runs" / SANITY_RUN / "sanity.json"
-    earlier = read_json(verdict_path)
+def ran_out_of_memory(run_dir: Path) -> bool:
+    """True when train_grpo.py recorded an out-of-memory session for this run."""
+    timing = read_json(run_dir / "timing.json") or {}
+    return any(session.get("status") == "out_of_memory" for session in timing.get("sessions", []))
+
+
+def run_sanity(env: dict[str, str], status: Status, path: TrainingPath) -> str:
+    """Run one path's 30-step sanity config and return PASS, FAIL, or OOM (out of GPU memory).
+
+    A verdict or an out-of-memory exit recorded by an earlier session counts without a rerun. Any
+    other failure raises StageError.
+    """
+    stage = f"sanity {path.sanity_run}"
+    run_dir = REPO / "runs" / path.sanity_run
+    earlier = read_json(run_dir / "sanity.json")
     if earlier is not None:
-        status.record("sanity", f"{earlier['verdict']} (recorded earlier)", 0.0, **earlier)
-        return earlier["verdict"] == "PASS"
-    command = [sys.executable, "train_grpo.py", "--config", SANITY_CONFIG, "--seed", str(SEED)]
-    code, seconds = run_stage("sanity", command, env)
-    verdict = read_json(verdict_path)
+        status.record(stage, f"{earlier['verdict']} (recorded earlier)", 0.0, **earlier)
+        return str(earlier["verdict"])
+    if ran_out_of_memory(run_dir):
+        status.record(stage, "OOM (recorded earlier)", 0.0)
+        return "OOM"
+    command = [sys.executable, "train_grpo.py", "--config", path.sanity_config, "--seed", str(SEED)]
+    code, seconds = run_stage(path.sanity_run, command, env)
+    if code == EXIT_OOM:
+        status.record(stage, "OOM", seconds, exit_code=code)
+        LOGGER.warning("%s ran out of GPU memory (exit code %d)", path.sanity_run, code)
+        return "OOM"
+    verdict = read_json(run_dir / "sanity.json")
     if code not in (0, EXIT_SANITY_FAIL) or verdict is None:
-        status.record("sanity", "failed", seconds, exit_code=code)
-        raise StageError(f"the sanity run crashed (exit code {code})")
-    status.record("sanity", verdict["verdict"], seconds, **verdict)
+        status.record(stage, "failed", seconds, exit_code=code)
+        raise StageError(f"the sanity run {path.sanity_run} crashed (exit code {code})")
+    status.record(stage, verdict["verdict"], seconds, **verdict)
     LOGGER.info(
-        "SANITY %s: steps %s mean %.4f vs steps %s mean %.4f, gain %.4f (needs %.2f)",
+        "SANITY %s for %s: steps %s mean %.4f vs steps %s mean %.4f, gain %.4f (needs %.2f)",
         verdict["verdict"],
+        path.sanity_run,
         verdict["late_steps"],
         verdict["late_mean"],
         verdict["early_steps"],
@@ -340,21 +389,55 @@ def run_sanity(env: dict[str, str], status: Status) -> bool:
         verdict["gain"],
         verdict["min_gain"],
     )
-    return verdict["verdict"] == "PASS"
+    return str(verdict["verdict"])
 
 
-def run_main(env: dict[str, str], status: Status) -> None:
-    """Run or resume the 300-step GRPO seed 1 run; a failure is recorded, not fatal."""
-    run_dir = REPO / "runs" / MAIN_RUN
+def choose_path(env: dict[str, str], status: Status) -> TrainingPath:
+    """Pass the sanity run at batch 32, or with accumulation when batch 32 runs out of memory.
+
+    The path taken goes into phase1_status.json. A FAIL, a crash, or running out of memory on
+    both paths raises StageError.
+    """
+    path, verdict = STANDARD, run_sanity(env, status, STANDARD)
+    reason = "batch 32 fit in GPU memory"
+    if verdict == "OOM":
+        LOGGER.warning(
+            "switching to %s and %s: batch 16 with 2 accumulation steps, 32 completions per step",
+            ACCUMULATED.sanity_config,
+            ACCUMULATED.main_config,
+        )
+        path, verdict = ACCUMULATED, run_sanity(env, status, ACCUMULATED)
+        reason = f"{STANDARD.sanity_run} ran out of GPU memory at batch 32"
+    status.data["path"] = {
+        "name": path.name,
+        "reason": reason,
+        "sanity_run": path.sanity_run,
+        "sanity_verdict": verdict,
+        "main_config": path.main_config,
+        "main_run": path.main_run,
+    }
+    status.save()
+    if verdict == "OOM":
+        raise StageError(f"{ACCUMULATED.sanity_run} also ran out of GPU memory")
+    if verdict != "PASS":
+        raise StageError(
+            f"sanity run {path.sanity_run} FAIL: steps 21 to 30 did not beat steps 1 to 10 by 0.15"
+        )
+    return path
+
+
+def run_main(env: dict[str, str], status: Status, path: TrainingPath) -> None:
+    """Run or resume the 300-step GRPO seed 1 run of the chosen path; a failure is recorded."""
+    run_dir = REPO / "runs" / path.main_run
     if (run_dir / "finished.json").is_file():
-        status.record("grpo-g8-s1", "skipped (finished earlier)", 0.0)
+        status.record(path.main_run, "skipped (finished earlier)", 0.0)
         return
-    command = [sys.executable, "train_grpo.py", "--config", MAIN_CONFIG, "--seed", str(SEED)]
-    code, seconds = run_stage("grpo-g8-s1", command, env)
+    command = [sys.executable, "train_grpo.py", "--config", path.main_config, "--seed", str(SEED)]
+    code, seconds = run_stage(path.main_run, command, env)
     best = read_json(run_dir / "best" / "score.json") or {}
     timing = read_json(run_dir / "timing.json") or {}
     status.record(
-        "grpo-g8-s1",
+        path.main_run,
         "ok" if code == 0 else f"failed (exit code {code})",
         seconds,
         best_step=best.get("step"),
@@ -406,9 +489,11 @@ def record_hours(status: Status, gpus: list[str]) -> None:
         }
     )
     hours["total_session_hours"] = round(sum(s["hours"] for s in hours["sessions"]), 3)
-    timing = read_json(REPO / "runs" / MAIN_RUN / "timing.json")
+    main_run = status.data.get("path", {}).get("main_run")
+    timing = read_json(REPO / "runs" / main_run / "timing.json") if main_run else None
     if timing is not None:
-        hours["grpo_g8_s1_train_hours"] = timing["train_hours"]
+        hours["main_run"] = main_run
+        hours["main_run_train_hours"] = timing["train_hours"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(hours, indent=2) + "\n", encoding="utf-8")
     LOGGER.info(
@@ -438,9 +523,8 @@ def main() -> None:
         if code != 0:
             raise StageError("tests failed")
         run_untuned_validation(env, status)
-        if not run_sanity(env, status):
-            raise StageError("sanity run FAIL: steps 21 to 30 did not beat steps 1 to 10 by 0.15")
-        run_main(env, status)
+        path = choose_path(env, status)
+        run_main(env, status, path)
         run_untuned_final(env, status)
         failed = [s["name"] for s in status.data["stages"] if s["outcome"].startswith("failed")]
         status.data["outcome"] = f"finished with failed stages {failed}" if failed else "finished"
