@@ -1,0 +1,92 @@
+# GRPO on GSM8K with Qwen2.5-0.5B-Instruct
+
+This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
+
+Phase 1 is the part built so far. It covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 adds the SFT baseline, seeds 2 and 3, the ablations, maj@8, the probe set, and the Gradio page.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `data.py` | GSM8K loading, the seed-0 splits, chat prompts, and the test-split guard |
+| `rewards.py` | `extract_answer(text, mode)` and the reward functions TRL calls |
+| `evaluate.py` | greedy scoring on validation, or once on test with `--final` |
+| `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, and the `best/` callback |
+| `utils.py` | seeding, config schema checks, logging, versions, and result files |
+| `configs/` | `grpo-sanity.yaml` and `grpo-g8.yaml` |
+| `data/splits.json` | the committed split, built once and never regenerated |
+| `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, and scoring |
+| `kaggle/` | the Phase 1 runner for a T4 kernel and its dataset tooling |
+
+## Setup
+
+The stack is pinned to the versions that ran the October pilot, which are torch 2.11.0, transformers 5.16.1, and trl 1.16.0 on Python 3.13.
+
+```bash
+uv venv --python 3.13 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m pytest -q
+.venv/bin/black --check -l 100 . && .venv/bin/ruff check .
+```
+
+## Data
+
+GSM8K comes from the Hugging Face Hub (`openai/gsm8k`, config `main`), pinned to revision `740312a`. With seed 0, `data.py` holds out 300 of the 7,473 training problems for validation and keeps 7,173 for training. Seed 0 is fixed in the code, whatever `--seed` a run uses. Row ids look like `train-00042`, and `python data.py --check` confirms that `data/splits.json` still matches a fresh build.
+
+Each prompt is the Qwen chat template applied to one fixed system message and the unchanged question. The system message reads "Reason step by step, then give the final answer on the last line as: #### <number>".
+
+Only `evaluate.py --final` can open the test split. Any other call raises `PermissionError` before a file is read. October pilots already scored test problems 0 to 99, so headline numbers come from the other 1,219 (`test-00100` to `test-01318`).
+
+## Answer extraction
+
+`extract_answer(text, "flexible")` returns the first number after the last `####`, or else the last number in the text. `extract_answer(text, "strict")` succeeds only when the last non-empty line is `####` and one number, followed by nothing except an optional period. Both modes drop `$` signs and thousands commas and return a float or `None`. Format compliance means strict extraction succeeds. An answer that does not parse counts as wrong and is tallied in every summary, never dropped.
+
+The main reward is 1.0 when the flexible answer matches the target within 1e-6. For the format ablation, a second weighted reward function adds 0.1 when strict extraction succeeds, so TRL logs both parts.
+
+## Running
+
+```bash
+python evaluate.py                                    # untuned model on the 300 validation problems
+python evaluate.py --limit 16                         # quick local check on 16 of them
+python train_grpo.py --config configs/grpo-sanity.yaml --seed 1
+python train_grpo.py --config configs/grpo-g8.yaml --seed 1
+python evaluate.py --final                            # untuned model on the test split, once
+python evaluate.py --checkpoint runs/grpo-g8-s1/best  # a trained run on validation
+```
+
+A run id is the config file name plus the seed, such as `grpo-g8-s1`. Any change to reward, prompt, or length needs a new config file. Rerunning a command with the same id resumes from the newest checkpoint, and a run whose saved config no longer matches the file refuses to start.
+
+Startup checks every config against the schema and stops with a message naming each missing, unknown, or mistyped key. YAML reads `3e-6` as a string, so learning rates are written `3.0e-6`. Both `bf16` and `fp16` must be present and false, since TRL 1.16.0 turns bf16 on when it is unset and the T4 cannot run that path. `train_grpo.py` sets the seed, the output folder, `save_total_limit=1`, float32 weights through `model_init_kwargs`, the reward weights, and `eval_strategy="no"` itself and rejects them in YAML. Every other option stays at the TRL 1.16.0 default, including `loss_type="dapo"`, `scale_rewards="group"`, gradient checkpointing on, and sampling at temperature 1.0.
+
+Exit codes are 0 for success, 1 for a config error, 2 for out of memory (logged with the batch settings, never retried), 3 when training stops on a NaN or on a mean completion length under 20 tokens for 20 straight steps, and 4 when the sanity run fails its criterion.
+
+## Outputs
+
+Everything for one run sits in `runs/<run_id>/`.
+
+- `config.yaml` is the frozen config with library versions and the git commit.
+- `metrics.jsonl` holds one StepLog per step (`reward_mean`, `reward_std`, `kl`, `completion_len_mean`, `trunc_rate`, plus `step_time`).
+- `train.log` is the timestamped log, and `tb/` holds the TensorBoard events.
+- `checkpoints/` keeps the latest checkpoint only, about 5.9 GB in float32 with optimizer state.
+- `best/` holds the weights, model config, tokenizer, and `score.json` for the best validation step.
+- `eval/<split>_step<N>.jsonl` has one record per problem, with a summary `.json` beside it.
+- `timing.json` adds up training time across sessions, and the sanity run also writes `sanity.json`.
+
+After every save the callback scores the 300 validation problems in `eval()` mode under `torch.no_grad()`, then hands the model back in `train()` mode. A new `best/` replaces the old one only when flexible accuracy beats the best so far, so on a tie the earlier step stays. `results/summary.csv` gets one row per method run. Training fills `best_step` and `t4_hours`, and `evaluate.py --final` fills the test columns.
+
+## Kaggle
+
+`kaggle/run_phase1.py` runs Phase 1 as a private script kernel on one T4 with internet on. It reads the code from a private dataset, `adesolanke/grpo-gsm8k-code`, which holds a tarball of the committed tree.
+
+```bash
+kaggle/make_dataset.sh                                  # builds kaggle/dist from git archive HEAD
+kaggle datasets create -p kaggle/dist                   # first upload
+kaggle datasets version -p kaggle/dist -m "<commit>"   # later uploads
+kaggle kernels push -p kaggle
+```
+
+First the runner unpacks the code into `/kaggle/working/grpo-gsm8k` and installs the pinned versions wherever the image differs. Then it runs pytest, scores the untuned model on validation, and runs the sanity config, stopping there unless mean reward over steps 21 to 30 beats steps 1 to 10 by at least 0.15. After that come the 300-step run with validation every 50 steps and a single test-split score for the untuned model. Scoring GRPO on test waits for Phase 2, so no checkpoint choice ever sees test data. Each stage runs on GPU 0 in its own process, and the kernel always finishes normally so its output is kept. `results/phase1_status.json` records each stage, and `results/t4_hours.json` records the GPU hours.
+
+A session that runs out of time continues in a new version with the earlier output attached as an input. Finished stages are skipped, and the GRPO run resumes from its last checkpoint and reloads `best/score.json`.
+
+Uploading `best/` weights to a private Hugging Face repository is deferred to Phase 2, because Kaggle Secrets cannot be attached to a kernel pushed through the API.
