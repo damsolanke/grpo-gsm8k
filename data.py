@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 from datasets import Dataset, load_dataset
 
-from utils import REPO_ROOT, read_json, setup_logging, write_json
+from utils import REPO_ROOT, read_json, set_seed, setup_logging, write_json
 
 LOGGER = logging.getLogger("data")
 
@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--path", type=Path, default=SPLITS_PATH, help="splits file location")
     args = parser.parse_args(argv)
     setup_logging()
+    set_seed(SPLIT_SEED)
     if args.check:
         matches = args.path.is_file() and read_json(args.path) == build_splits()
         LOGGER.info("%s %s a fresh build", args.path, "matches" if matches else "does NOT match")
