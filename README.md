@@ -65,7 +65,7 @@ Exit codes are 0 for success, 1 for a config error, 2 for out of memory (logged 
 Everything for one run sits in `runs/<run_id>/`.
 
 - `config.yaml` is the frozen config with library versions and the git commit.
-- `metrics.jsonl` holds one StepLog per step (`reward_mean`, `reward_std`, `kl`, `completion_len_mean`, `trunc_rate`, plus `step_time`).
+- `metrics.jsonl` holds one StepLog per step (`reward_mean`, `reward_std`, `kl`, `completion_len_mean`, `trunc_rate`, plus `step_time` and the peak GPU memory as `peak_allocated_gb` and `peak_reserved_gb`).
 - `train.log` is the timestamped log, and `tb/` holds the TensorBoard events.
 - `checkpoints/` keeps the latest checkpoint only, about 5.9 GB in float32 with optimizer state.
 - `best/` holds the weights, model config, tokenizer, and `score.json` for the best validation step.
@@ -87,7 +87,7 @@ kaggle kernels push -p kaggle
 
 First the runner unpacks the code into `/kaggle/working/grpo-gsm8k` and installs the pinned versions wherever the image differs. Then it runs pytest, scores the untuned model on validation, and runs the sanity config, stopping there unless mean reward over steps 21 to 30 beats steps 1 to 10 by at least 0.15. After that come the 300-step run with validation every 50 steps and a single test-split score for the untuned model. Scoring GRPO on test waits for Phase 2, so no checkpoint choice ever sees test data. Each stage runs on GPU 0 in its own process, and the kernel always finishes normally so its output is kept. `results/phase1_status.json` records each stage, and `results/t4_hours.json` records the GPU hours.
 
-If the batch-32 sanity run runs out of T4 memory, the runner reruns it with `grpo-sanity-ga2.yaml` and, once that passes, trains `grpo-g8-ga2.yaml` (run id `grpo-g8-ga2-s1`). Those configs compute the loss on 16 completions at a time over 2 accumulation steps, so each optimizer step still sees the same 4 prompts and 32 completions, and the status file names the path that ran.
+Each `-ga2` config computes the loss on 16 completions at a time over 2 accumulation steps, so every optimizer step still sees the same 4 prompts and 32 completions. Kaggle runs switch to them when the batch-32 sanity run runs out of T4 memory, when it passes but reserves more than 13.5 GB, or when `grpo-g8` itself runs out of memory. In that last case the batch-32 logs move to `runs/failed/` and `grpo-g8-ga2-s1` starts again from step 0, provided the session's 11.5-hour budget still covers it. Whichever path ran, and why, ends up in the status file.
 
 A session that runs out of time continues in a new version with the earlier output attached as an input. Finished stages are skipped, and the GRPO run resumes from its last checkpoint and reloads `best/score.json`.
 

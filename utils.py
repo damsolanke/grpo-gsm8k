@@ -126,11 +126,18 @@ def device_name(device: torch.device) -> str:
     return "CPU"
 
 
-def peak_memory_gb() -> float | None:
-    """Peak CUDA memory held by tensors so far in GB, or None when not on CUDA."""
+def peak_memory_gb() -> dict[str, float | None]:
+    """Peak CUDA memory so far in GB (1e9 bytes), as held by tensors and as reserved from the GPU.
+
+    The reserved figure is what the process actually occupied, so it is the one to compare with the
+    card's capacity. Both are None when not on CUDA.
+    """
     if not torch.cuda.is_available():
-        return None
-    return torch.cuda.max_memory_allocated() / 1e9
+        return {"peak_allocated_gb": None, "peak_reserved_gb": None}
+    return {
+        "peak_allocated_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
+        "peak_reserved_gb": round(torch.cuda.max_memory_reserved() / 1e9, 3),
+    }
 
 
 def is_out_of_memory(exc: BaseException) -> bool:

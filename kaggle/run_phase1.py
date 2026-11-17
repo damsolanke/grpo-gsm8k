@@ -11,9 +11,11 @@ grpo-gsm8k/results/phase1_status.json or the end of the log to see what happened
 out of time can continue in a new version with this kernel's earlier output attached as an input.
 Finished stages are then skipped and the GRPO run resumes from its last checkpoint.
 
-If the batch-32 sanity run runs out of GPU memory, the runner switches to the gradient-accumulation
-configs (batch 16, 2 steps, still 32 completions per optimizer step) for the sanity run and the
-300-step run, and records the path it took in phase1_status.json.
+Out of GPU memory, the runner switches to the gradient-accumulation configs (batch 16, 2 steps,
+still 32 completions per optimizer step). That happens when the batch-32 sanity run runs out of
+memory, when it passes but reserves more than PEAK_MEMORY_LIMIT_GB, or when the batch-32 300-step
+run runs out of memory, which restarts it from step 0 if the session budget allows. The path taken
+is recorded in phase1_status.json.
 """
 
 from __future__ import annotations
@@ -48,6 +50,24 @@ TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 EXIT_OOM = 2
 EXIT_SANITY_FAIL = 4
 OUTPUT_WARN_GB = 18.0
+# The sanity run trains on the first 16 problems only, and the full run meets longer prompts. When
+# the batch-32 sanity run reserves more than this many GB (1e9 bytes) on the T4 (15,360 MiB in
+# all), the 300-step run starts with accumulation instead.
+PEAK_MEMORY_LIMIT_GB = 13.5
+# Kaggle stops a GPU session at 12 hours; the last half hour stays free for scoring and saving.
+SESSION_BUDGET_HOURS = 11.5
+# max_steps and the number of saves (one validation each) in grpo-g8.yaml and grpo-g8-ga2.yaml
+MAIN_STEPS = 300
+MAIN_SAVES = 6
+N_VALIDATION = 300
+N_TEST = 1319
+# Used for the restart estimate only when this session has not measured them yet
+DEFAULT_STEP_SECONDS = 45.0
+DEFAULT_VALIDATION_SECONDS = 300.0
+CHECKPOINT_SECONDS = 60.0
+STARTUP_SECONDS = 120.0
+FAILED_DIR = "failed"
+WEIGHT_DIRS = ("checkpoints", "best", "best.tmp", "best.old")
 
 LOGGER = logging.getLogger("phase1")
 
@@ -326,6 +346,21 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Rows of a JSONL file, or an empty list when it does not exist."""
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def run_peak_gb(run_dir: Path) -> float | None:
+    """Most GPU memory a run reserved, from the peak_reserved_gb field of its step logs."""
+    peaks = [row.get("peak_reserved_gb") for row in read_jsonl(run_dir / "metrics.jsonl")]
+    measured = [peak for peak in peaks if peak is not None]
+    return max(measured) if measured else None
+
+
 def run_untuned_validation(env: dict[str, str], status: Status) -> None:
     """Score the untuned model on the 300 validation problems."""
     if (REPO / "runs/untuned/eval/validation_step0.json").is_file():
@@ -409,12 +444,10 @@ def choose_path(env: dict[str, str], status: Status) -> TrainingPath:
         path, verdict = ACCUMULATED, run_sanity(env, status, ACCUMULATED)
         reason = f"{STANDARD.sanity_run} ran out of GPU memory at batch 32"
     status.data["path"] = {
-        "name": path.name,
-        "reason": reason,
+        "sanity_path": path.name,
+        "sanity_reason": reason,
         "sanity_run": path.sanity_run,
         "sanity_verdict": verdict,
-        "main_config": path.main_config,
-        "main_run": path.main_run,
     }
     status.save()
     if verdict == "OOM":
@@ -426,24 +459,149 @@ def choose_path(env: dict[str, str], status: Status) -> TrainingPath:
     return path
 
 
-def run_main(env: dict[str, str], status: Status, path: TrainingPath) -> None:
-    """Run or resume the 300-step GRPO seed 1 run of the chosen path; a failure is recorded."""
+def choose_main_path(status: Status, sanity_path: TrainingPath) -> TrainingPath:
+    """Pick the 300-step config once the sanity run has passed, and record why."""
+    path_info = status.data.setdefault("path", {})
+    failed_before = (REPO / "runs" / FAILED_DIR / STANDARD.main_run).exists()
+    if sanity_path is ACCUMULATED:
+        path, reason = ACCUMULATED, "the sanity run itself needed accumulation"
+    elif failed_before or (REPO / "runs" / ACCUMULATED.main_run).exists():
+        path, reason = ACCUMULATED, "an earlier session moved the 300-step run to accumulation"
+    else:
+        peak = run_peak_gb(REPO / "runs" / STANDARD.sanity_run)
+        path_info["sanity_peak_reserved_gb"] = peak
+        limit = f"the {PEAK_MEMORY_LIMIT_GB} GB limit"
+        if peak is None:
+            path, reason = STANDARD, "the sanity step logs hold no GPU memory peak"
+        elif peak > PEAK_MEMORY_LIMIT_GB:
+            path, reason = (
+                ACCUMULATED,
+                f"the batch-32 sanity run reserved {peak:.2f} GB, above {limit}",
+            )
+        else:
+            path, reason = (
+                STANDARD,
+                f"the batch-32 sanity run reserved {peak:.2f} GB, within {limit}",
+            )
+    path_info.update(main_config=path.main_config, main_run=path.main_run, main_reason=reason)
+    status.save()
+    LOGGER.info("300-step run %s: %s", path.main_run, reason)
+    return path
+
+
+def run_training(env: dict[str, str], status: Status, path: TrainingPath) -> int:
+    """Run or resume one 300-step config, record the outcome, and return its exit code."""
     run_dir = REPO / "runs" / path.main_run
     if (run_dir / "finished.json").is_file():
         status.record(path.main_run, "skipped (finished earlier)", 0.0)
-        return
+        return 0
     command = [sys.executable, "train_grpo.py", "--config", path.main_config, "--seed", str(SEED)]
     code, seconds = run_stage(path.main_run, command, env)
     best = read_json(run_dir / "best" / "score.json") or {}
     timing = read_json(run_dir / "timing.json") or {}
+    if code == 0:
+        outcome = "ok"
+    elif code == EXIT_OOM and path is STANDARD:
+        outcome = "OOM"  # run_main restarts it with accumulation
+    elif code == EXIT_OOM:
+        outcome = "failed (out of GPU memory)"
+    else:
+        outcome = f"failed (exit code {code})"
     status.record(
         path.main_run,
-        "ok" if code == 0 else f"failed (exit code {code})",
+        outcome,
         seconds,
         best_step=best.get("step"),
         best_acc_flex=best.get("acc_flex"),
         train_hours=timing.get("train_hours"),
+        peak_reserved_gb=run_peak_gb(run_dir),
     )
+    return code
+
+
+def archive_failed_run(run_id: str) -> Path:
+    """Move a failed run's logs to runs/failed/<run_id> and delete its weights and checkpoints."""
+    run_dir = REPO / "runs" / run_id
+    kept = REPO / "runs" / FAILED_DIR / run_id
+    if kept.exists():
+        shutil.rmtree(kept)
+    kept.mkdir(parents=True)
+    for item in sorted(run_dir.iterdir()):
+        if item.name not in WEIGHT_DIRS:
+            shutil.move(str(item), str(kept / item.name))
+    shutil.rmtree(run_dir)
+    LOGGER.info("kept the logs of %s in %s and deleted its weights", run_id, kept)
+    return kept
+
+
+def restart_hours(failed_logs: Path) -> float:
+    """Hours a fresh 300-step run plus a still-pending untuned test score should take on this T4.
+
+    Step time comes from the run that just failed and validation time from the untuned validation
+    pass, both measured earlier in the session.
+    """
+    steps = [
+        row["step_time"]
+        for row in read_jsonl(failed_logs / "metrics.jsonl")
+        if row.get("step_time")
+    ]
+    step_seconds = sum(steps) / len(steps) if steps else DEFAULT_STEP_SECONDS
+    untuned = read_json(REPO / "runs/untuned/eval/validation_step0.json") or {}
+    validation_seconds = float(untuned.get("seconds", DEFAULT_VALIDATION_SECONDS))
+    seconds = MAIN_STEPS * step_seconds + MAIN_SAVES * (validation_seconds + CHECKPOINT_SECONDS)
+    seconds += STARTUP_SECONDS
+    if not (REPO / "runs/untuned/eval/test_step0.json").is_file():
+        seconds += validation_seconds * N_TEST / N_VALIDATION
+    return seconds / 3600
+
+
+def run_main(env: dict[str, str], status: Status, path: TrainingPath) -> None:
+    """Run the 300-step config; if batch 32 runs out of memory, restart with accumulation from 0.
+
+    The restart starts only when the hours used so far plus its estimate stay inside the session
+    budget; otherwise it is recorded as not started, for a new kernel version to pick up.
+    """
+    code = run_training(env, status, path)
+    if path is not STANDARD or code != EXIT_OOM:
+        return
+    kept = archive_failed_run(STANDARD.main_run)
+    estimate = restart_hours(kept)
+    elapsed = (time.monotonic() - status.started) / 3600
+    path_info = status.data.setdefault("path", {})
+    path_info.update(
+        restarted_from=STANDARD.main_run,
+        failed_logs=str(kept.relative_to(REPO)),
+        restart_estimate_hours=round(estimate, 2),
+        hours_used_before_restart=round(elapsed, 2),
+    )
+    if elapsed + estimate > SESSION_BUDGET_HOURS:
+        reason = (
+            f"not started: {elapsed:.1f} h used plus about {estimate:.1f} h needed would pass the "
+            f"{SESSION_BUDGET_HOURS} h budget"
+        )
+        path_info["main_reason"] = f"{STANDARD.main_run} ran out of GPU memory; restart {reason}"
+        status.record(ACCUMULATED.main_run, f"failed ({reason})", 0.0)
+        LOGGER.error(
+            "%s ran out of GPU memory; %s %s", STANDARD.main_run, ACCUMULATED.main_run, reason
+        )
+        return
+    path_info.update(
+        main_config=ACCUMULATED.main_config,
+        main_run=ACCUMULATED.main_run,
+        main_reason=(
+            f"{STANDARD.main_run} ran out of GPU memory, so {ACCUMULATED.main_run} restarted "
+            "from step 0"
+        ),
+    )
+    status.save()
+    LOGGER.warning(
+        "%s ran out of GPU memory; restarting as %s from step 0 (about %.1f h, %.1f h used)",
+        STANDARD.main_run,
+        ACCUMULATED.main_run,
+        estimate,
+        elapsed,
+    )
+    run_training(env, status, ACCUMULATED)
 
 
 def run_untuned_final(env: dict[str, str], status: Status) -> None:
@@ -494,6 +652,9 @@ def record_hours(status: Status, gpus: list[str]) -> None:
     if timing is not None:
         hours["main_run"] = main_run
         hours["main_run_train_hours"] = timing["train_hours"]
+    failed = read_json(REPO / "runs" / FAILED_DIR / STANDARD.main_run / "timing.json")
+    if failed is not None:
+        hours["failed_run_train_hours"] = failed["train_hours"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(hours, indent=2) + "\n", encoding="utf-8")
     LOGGER.info(
@@ -523,8 +684,8 @@ def main() -> None:
         if code != 0:
             raise StageError("tests failed")
         run_untuned_validation(env, status)
-        path = choose_path(env, status)
-        run_main(env, status, path)
+        sanity_path = choose_path(env, status)
+        run_main(env, status, choose_main_path(status, sanity_path))
         run_untuned_final(env, status)
         failed = [s["name"] for s in status.data["stages"] if s["outcome"].startswith("failed")]
         status.data["outcome"] = f"finished with failed stages {failed}" if failed else "finished"

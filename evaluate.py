@@ -366,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "device": device_name(device),
         "seconds": round(seconds, 1),
         "seconds_per_problem": round(seconds / len(records), 3),
-        "peak_memory_gb": peak_memory_gb(),
+        **peak_memory_gb(),
         **summarize(records),
     }
     if args.final:

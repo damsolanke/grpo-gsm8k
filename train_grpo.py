@@ -114,7 +114,8 @@ class StepLogger(TrainerCallback):
 
     TRL's log keys map onto the StepLog schema as reward -> reward_mean, reward_std -> reward_std,
     kl -> kl (absent, so null, when beta is 0), completions/mean_length -> completion_len_mean, and
-    completions/clipped_ratio -> trunc_rate. step_time is kept as well for re-timing the T4.
+    completions/clipped_ratio -> trunc_rate. step_time and the GPU memory peaks are kept as well,
+    for re-timing the T4 and for the Kaggle runner's memory check.
     """
 
     def __init__(self, path: Path) -> None:
@@ -142,11 +143,12 @@ class StepLogger(TrainerCallback):
             "completion_len_mean": logs.get("completions/mean_length"),
             "trunc_rate": logs.get("completions/clipped_ratio"),
             "step_time": logs.get("step_time"),
+            **peak_memory_gb(),
         }
         append_jsonl(self.path, row)
         LOGGER.info(
             "step %d: reward %s (std %s), length %s, truncated %s, loss %s, grad norm %s, %s s, "
-            "peak GPU memory %s GB",
+            "peak GPU memory %s GB allocated, %s GB reserved",
             step,
             _fmt(row["reward_mean"]),
             _fmt(row["reward_std"]),
@@ -155,7 +157,8 @@ class StepLogger(TrainerCallback):
             _fmt(logs.get("loss"), 4),
             _fmt(logs.get("grad_norm")),
             _fmt(row["step_time"], 1),
-            _fmt(peak_memory_gb(), 2),
+            _fmt(row["peak_allocated_gb"], 2),
+            _fmt(row["peak_reserved_gb"], 2),
         )
         # The Trainer hides a NaN loss in its logs by default (logging_nan_inf_filter), but a NaN
         # loss also makes the gradient norm NaN, so checking grad_norm catches it.
@@ -581,12 +584,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             trainer.state.global_step,
             status,
         )
+        peaks = peak_memory_gb()
         LOGGER.info(
-            "session %s at step %d; %.3f training hours so far; peak GPU memory %s GB",
+            "session %s at step %d; %.3f training hours so far; peak GPU memory %s GB allocated, "
+            "%s GB reserved",
             status,
             trainer.state.global_step,
             timing["train_hours"],
-            _fmt(peak_memory_gb(), 2),
+            _fmt(peaks["peak_allocated_gb"], 2),
+            _fmt(peaks["peak_reserved_gb"], 2),
         )
     if code != 0:
         return code
