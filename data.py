@@ -1,9 +1,9 @@
 """GSM8K loading, the fixed seed-0 splits, and the chat prompts every script shares.
 
-`python data.py` writes data/splits.json once (it refuses to replace a different file), and `python
-data.py --check` confirms the committed file still matches a fresh build. Training and validation
-read ids from that file. The test split opens only through `load_rows("test", allow_test=True)`,
-which only `evaluate.py --final` calls.
+`python data.py` writes data/splits.json once and refuses to replace a different file.
+`python data.py --check` confirms the committed file still matches a fresh build. Training and
+validation read ids from that file. The test split opens only through
+`load_rows("test", allow_test=True)`, which only `evaluate.py --final` calls.
 """
 
 from __future__ import annotations
