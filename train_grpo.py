@@ -57,6 +57,7 @@ from utils import (
     library_versions,
     load_config,
     load_yaml,
+    peak_memory_gb,
     pick_device,
     read_json,
     read_jsonl,
@@ -144,7 +145,8 @@ class StepLogger(TrainerCallback):
         }
         append_jsonl(self.path, row)
         LOGGER.info(
-            "step %d: reward %s (std %s), length %s, truncated %s, loss %s, grad norm %s, %s s",
+            "step %d: reward %s (std %s), length %s, truncated %s, loss %s, grad norm %s, %s s, "
+            "peak GPU memory %s GB",
             step,
             _fmt(row["reward_mean"]),
             _fmt(row["reward_std"]),
@@ -153,6 +155,7 @@ class StepLogger(TrainerCallback):
             _fmt(logs.get("loss"), 4),
             _fmt(logs.get("grad_norm")),
             _fmt(row["step_time"], 1),
+            _fmt(peak_memory_gb(), 2),
         )
         # The Trainer hides a NaN loss in its logs by default (logging_nan_inf_filter), but a NaN
         # loss also makes the gradient norm NaN, so checking grad_norm catches it.
@@ -579,10 +582,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             status,
         )
         LOGGER.info(
-            "session %s at step %d; %.3f training hours so far",
+            "session %s at step %d; %.3f training hours so far; peak GPU memory %s GB",
             status,
             trainer.state.global_step,
             timing["train_hours"],
+            _fmt(peak_memory_gb(), 2),
         )
     if code != 0:
         return code

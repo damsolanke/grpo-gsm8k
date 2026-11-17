@@ -192,6 +192,9 @@ def child_env() -> dict[str, str]:
         TOKENIZERS_PARALLELISM="false",
         TQDM_DISABLE="1",
         HF_HUB_DISABLE_PROGRESS_BARS="1",
+        # The 384-token run sits closer to the T4's 15 GB than the 320-token pilot did; expandable
+        # segments cut allocator fragmentation without changing any computation.
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
     )
     return env
 

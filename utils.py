@@ -126,6 +126,13 @@ def device_name(device: torch.device) -> str:
     return "CPU"
 
 
+def peak_memory_gb() -> float | None:
+    """Peak CUDA memory held by tensors so far in GB, or None when not on CUDA."""
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.max_memory_allocated() / 1e9
+
+
 def is_out_of_memory(exc: BaseException) -> bool:
     """True for CUDA out-of-memory errors and for the RuntimeError that MPS raises instead."""
     if isinstance(exc, torch.OutOfMemoryError):

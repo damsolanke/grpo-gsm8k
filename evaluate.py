@@ -38,6 +38,7 @@ from utils import (
     device_name,
     is_out_of_memory,
     library_versions,
+    peak_memory_gb,
     pick_device,
     read_json,
     run_summary_fields,
@@ -365,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "device": device_name(device),
         "seconds": round(seconds, 1),
         "seconds_per_problem": round(seconds / len(records), 3),
+        "peak_memory_gb": peak_memory_gb(),
         **summarize(records),
     }
     if args.final:
