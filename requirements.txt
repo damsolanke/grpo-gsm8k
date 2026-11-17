@@ -1,0 +1,18 @@
+# Spec stack (the versions that ran the October pilot on a Kaggle T4)
+torch==2.11.0
+transformers==5.16.1
+trl==1.16.0
+
+# Support libraries, exact versions installed for Phase 1
+accelerate==1.16.0
+datasets==5.2.0
+numpy==2.5.5
+pandas==3.1.1
+matplotlib==3.11.2
+pyyaml==6.0.3
+tensorboard==2.21.0
+
+# Tests and code style
+pytest==9.2.0
+black==26.10.1
+ruff==0.17.5

@@ -1,0 +1,25 @@
+# Environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+.env
+
+# Run outputs, checkpoints, and weights stay out of git
+runs/
+checkpoints/
+checkpoint-*/
+best/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# TensorBoard event files and folders
+tb/
+events.out.tfevents.*
+
+# Kaggle dataset build output
+kaggle/dist/
