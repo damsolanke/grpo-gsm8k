@@ -1,0 +1,26 @@
+# Main GRPO run (spec section 6), group size 8. Run id grpo-g8-s<seed>; seed 1 is GRPO seed 1.
+# train_grpo.py adds seed, output_dir, save_total_limit=1, float32 model_init_kwargs, reward_weights, and
+# eval_strategy="no". Options not listed stay at TRL 1.16.0 defaults (loss_type "dapo", scale_rewards
+# "group", gradient_checkpointing true, temperature 1.0, AdamW with no weight decay and linear decay).
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: main
+data:
+  split_file: data/splits.json
+  subset: null
+trainer:
+  num_generations: 8
+  per_device_train_batch_size: 32
+  max_completion_length: 384
+  mask_truncated_completions: true
+  learning_rate: 3.0e-6
+  max_steps: 300
+  save_steps: 50
+  logging_steps: 1
+  beta: 0.0
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384

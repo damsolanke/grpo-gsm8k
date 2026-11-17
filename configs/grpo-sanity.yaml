@@ -1,0 +1,29 @@
+# 30-step sanity run on the first 16 training ids, with the grpo-g8 trainer settings otherwise.
+# It passes when mean reward over steps 21 to 30 beats steps 1 to 10 by at least 0.15. Nothing is
+# checkpointed or validated, since the run only checks that the reward signal moves.
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: main
+data:
+  split_file: data/splits.json
+  subset: 16
+trainer:
+  num_generations: 8
+  per_device_train_batch_size: 32
+  max_completion_length: 384
+  mask_truncated_completions: true
+  learning_rate: 3.0e-6
+  max_steps: 30
+  save_strategy: "no"
+  logging_steps: 1
+  beta: 0.0
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384
+  reward_gain:
+    early_steps: [1, 10]
+    late_steps: [21, 30]
+    min_gain: 0.15
