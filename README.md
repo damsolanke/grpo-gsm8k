@@ -103,19 +103,19 @@ The second sign is checked at every save. It compares the mean training reward o
 
 ## Figures
 
-`python figures.py` loads no model either. It reads the saved scores under `runs/` and writes PNG files to `results/figures/`, with `figures.json` beside them holding every number that was drawn. A figure whose runs are not scored yet is skipped with a log line, so the command works at any point of Phase 2.
+`python figures.py` loads no model either. It reads the saved scores under `runs/` and writes PNG files to `results/figures/`, with `figures.json` beside them holding every number that was drawn. A figure whose runs are not scored yet is skipped with a log line and any older copy of it is removed, so the command works at any point of Phase 2 and the folder always matches the runs. A figure whose files cannot be read, such as a run with two greedy test files, is reported while the others are still drawn, and the command then exits with 1.
 
 | File | What it shows |
 |---|---|
 | `test_accuracy.png` | each method's accuracy on the 1,219 unseen test problems |
-| `method_gaps.png` | each gap between two methods with its bootstrap interval |
+| `method_gaps.png` | each gap between two methods with its bootstrap interval and the gap for every pairing of single seeds |
 | `validation_curves.png` | validation accuracy at every save, for GRPO and for SFT |
 | `training_curves.png` | GRPO training reward and completion length, each as a mean over the last 20 steps |
 | `ablations.png` | the three ablations beside the main setting, by accuracy, format compliance, and length |
 | `probe_accuracy.png` | each method's accuracy on the 500 probe problems |
 | `majority_vote.png` | greedy accuracy against maj@8 for every model that has both scores |
 
-A method keeps one color in every figure, blue for GRPO, orange for SFT, and green for the untuned model. The three were checked as a set for red-green and blue-yellow color blindness. Where a method has several seeds, the mark is their mean and the line through it reaches one standard deviation to each side. Bars start at zero. Text stays black or gray, so color only ever marks a method.
+A method keeps one color in every figure, blue for GRPO, orange for SFT, and green for the untuned model. The three were checked as a set for red-green and blue-yellow color blindness. Where a method has several seeds, the mark is their mean and the line or band through it reaches one standard deviation to each side. A mean is drawn only at steps that every seed reached, so it never mixes seed counts. The bootstrap interval covers the draw of test problems and not the choice of seed, which is why the gap figure adds the single-seed pairings. Bars start at zero. Text stays black or gray, so color only ever marks a method.
 
 ## Demo page
 
