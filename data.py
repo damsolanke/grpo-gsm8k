@@ -1,9 +1,12 @@
-"""GSM8K loading, the fixed seed-0 splits, and the chat prompts every script shares.
+"""GSM8K loading, the fixed seed-0 splits, the probe set, and the chat prompts every script shares.
 
 `python data.py` writes data/splits.json once and refuses to replace a different file.
 `python data.py --check` confirms the committed file still matches a fresh build. Training and
 validation read ids from that file. The test split opens only through
 `load_rows("test", allow_test=True)`, which only `evaluate.py --final` calls.
+
+`python data.py --probe` does the same for data/probe.jsonl, 500 templated arithmetic word problems
+of two to four operations with computed answers. They are used only for evaluation.
 """
 
 from __future__ import annotations
@@ -11,14 +14,22 @@ from __future__ import annotations
 import argparse
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from datasets import Dataset, load_dataset
 
-from utils import REPO_ROOT, read_json, set_seed, setup_logging, write_json
+from utils import (
+    REPO_ROOT,
+    read_json,
+    read_jsonl,
+    set_seed,
+    setup_logging,
+    write_json,
+    write_jsonl,
+)
 
 LOGGER = logging.getLogger("data")
 
@@ -33,10 +44,18 @@ SPLIT_SEED = 0
 # The October pilots scored test problems 0 to 99, so primary results use the other 1,219.
 PILOT_TEST_COUNT = 100
 SPLITS_PATH = REPO_ROOT / "data" / "splits.json"
+PROBE_PATH = REPO_ROOT / "data" / "probe.jsonl"
+N_PROBE = 500
+PROBE_SEED = 0
 SYSTEM_PROMPT = "Reason step by step, then give the final answer on the last line as: #### <number>"
 
 _CALCULATOR_NOTE = re.compile(r"<<[^<>]*>>")
 _ID_PATTERN = re.compile(r"(train|test)-(\d{5})")
+
+_NAMES = ("Ada", "Ben", "Chidi", "Dana", "Elena", "Farid", "Grace", "Hugo", "Ines", "Jonah")
+_ITEMS = ("notebooks", "candles", "mugs", "posters", "plants", "scarves")
+_THINGS = ("marbles", "stickers", "stamps", "shells", "trading cards", "beads")
+_PURCHASES = ("bicycle helmet", "desk lamp", "pair of boots", "board game", "backpack")
 
 
 def make_id(split: str, index: int) -> str:
@@ -197,14 +216,210 @@ def primary_test_ids() -> list[str]:
     return [make_id("test", i) for i in range(PILOT_TEST_COUNT, N_TEST)]
 
 
+def _pick(rng: np.random.RandomState, options: tuple[str, ...]) -> str:
+    """One entry of a tuple, drawn from the seeded stream."""
+    return options[int(rng.randint(len(options)))]
+
+
+def _between(rng: np.random.RandomState, low: int, high: int) -> int:
+    """An integer from low to high, both included."""
+    return int(rng.randint(low, high + 1))
+
+
+def _probe_change(rng: np.random.RandomState) -> tuple[str, int]:
+    """Two operations: bill - count * price."""
+    name, item = _pick(rng, _NAMES), _pick(rng, _ITEMS)
+    count, price = _between(rng, 2, 9), _between(rng, 2, 12)
+    bills = [bill for bill in (20, 50, 100, 200) if bill > count * price]
+    bill = bills[int(rng.randint(len(bills)))]
+    question = (
+        f"{name} buys {count} {item} at ${price} each and pays with a ${bill} bill. "
+        f"How many dollars of change does {name} get back?"
+    )
+    return question, bill - count * price
+
+
+def _probe_trip(rng: np.random.RandomState) -> tuple[str, int]:
+    """Two operations: speed * hours + extra."""
+    speed, hours, extra = _between(rng, 20, 65), _between(rng, 2, 6), _between(rng, 5, 40)
+    question = (
+        f"A bus drives at {speed} miles per hour for {hours} hours and then goes {extra} more "
+        "miles on side roads. How many miles does it travel in all?"
+    )
+    return question, speed * hours + extra
+
+
+def _probe_collection(rng: np.random.RandomState) -> tuple[str, int]:
+    """Two operations: start - given + found."""
+    name, things = _pick(rng, _NAMES), _pick(rng, _THINGS)
+    start, given, found = _between(rng, 40, 120), _between(rng, 5, 35), _between(rng, 3, 30)
+    question = (
+        f"{name} has {start} {things}. {name} gives {given} of them to a friend and later finds "
+        f"{found} more. How many {things} does {name} have now?"
+    )
+    return question, start - given + found
+
+
+def _probe_bakery(rng: np.random.RandomState) -> tuple[str, int]:
+    """Three operations: (trays * per_tray - sold) / box."""
+    trays, per_tray, box = _between(rng, 3, 9), _between(rng, 8, 24), _between(rng, 4, 8)
+    baked = trays * per_tray
+    boxes = _between(rng, 2, (baked - 5) // box)
+    sold = baked - boxes * box
+    question = (
+        f"A bakery bakes {trays} trays of {per_tray} muffins each. It sells {sold} muffins in the "
+        f"morning and packs the rest into boxes of {box}. How many boxes does it fill?"
+    )
+    return question, boxes
+
+
+def _probe_eggs(rng: np.random.RandomState) -> tuple[str, int]:
+    """Three operations: (hens * eggs - kept) * price."""
+    name = _pick(rng, _NAMES)
+    hens, eggs, price = _between(rng, 4, 12), _between(rng, 3, 7), _between(rng, 2, 5)
+    kept = _between(rng, 2, 10)
+    question = (
+        f"{name} keeps {hens} hens, and each hen lays {eggs} eggs a week. {name} keeps {kept} "
+        f"eggs for the family and sells the rest for ${price} each. How many dollars does {name} "
+        "make from eggs each week?"
+    )
+    return question, (hens * eggs - kept) * price
+
+
+def _probe_savings(rng: np.random.RandomState) -> tuple[str, int]:
+    """Three operations: (weekly * weeks - spent) / jars."""
+    name, purchase = _pick(rng, _NAMES), _pick(rng, _PURCHASES)
+    weekly, weeks, jars = _between(rng, 10, 40), _between(rng, 4, 12), _between(rng, 2, 5)
+    saved = weekly * weeks
+    each = _between(rng, 5, (saved - 10) // jars)
+    spent = saved - each * jars
+    question = (
+        f"{name} saves ${weekly} a week for {weeks} weeks, spends ${spent} on a {purchase}, and "
+        f"splits what is left equally among {jars} savings jars. How many dollars go into each "
+        "jar?"
+    )
+    return question, each
+
+
+def _probe_school(rng: np.random.RandomState) -> tuple[str, int]:
+    """Four operations: (classes * students - absent) / team * pencils."""
+    classes, students = _between(rng, 3, 8), _between(rng, 18, 30)
+    team, pencils = _between(rng, 3, 6), _between(rng, 2, 5)
+    enrolled = classes * students
+    absent = enrolled % team + team * _between(rng, 0, 2)
+    if absent == 0:
+        absent = team
+    question = (
+        f"A school has {classes} classes of {students} students each. On a trip day {absent} "
+        f"students are absent, and the rest form teams of {team}. Each team gets {pencils} "
+        "pencils. How many pencils are handed out?"
+    )
+    return question, (enrolled - absent) // team * pencils
+
+
+def _probe_wages(rng: np.random.RandomState) -> tuple[str, int]:
+    """Four operations: (rate * hours * days - fees) / people."""
+    name = _pick(rng, _NAMES)
+    rate, hours, days = _between(rng, 12, 30), _between(rng, 4, 8), _between(rng, 3, 6)
+    people = _between(rng, 2, 4)
+    earned = rate * hours * days
+    fees = _between(rng, 20, 90)
+    fees += (earned - fees) % people
+    question = (
+        f"{name} earns ${rate} an hour and works {hours} hours a day for {days} days. After paying "
+        f"${fees} in fees, {name} splits the rest equally among {people} family members. How many "
+        "dollars does each one get?"
+    )
+    return question, (earned - fees) // people
+
+
+ProbeTemplate = Callable[[np.random.RandomState], tuple[str, int]]
+# (name, operations in the solution, generator); the probe set cycles through them in this order.
+PROBE_TEMPLATES: tuple[tuple[str, int, ProbeTemplate], ...] = (
+    ("change", 2, _probe_change),
+    ("trip", 2, _probe_trip),
+    ("collection", 2, _probe_collection),
+    ("bakery", 3, _probe_bakery),
+    ("eggs", 3, _probe_eggs),
+    ("savings", 3, _probe_savings),
+    ("school", 4, _probe_school),
+    ("wages", 4, _probe_wages),
+)
+
+
+def build_probe(n: int = N_PROBE, seed: int = PROBE_SEED) -> list[dict[str, Any]]:
+    """`n` distinct templated word problems with computed integer answers, from a fixed seed.
+
+    Like the splits, this uses NumPy's legacy RandomState stream, which is frozen across releases,
+    so a rebuild on any machine gives the same problems. A draw that repeats an earlier question or
+    gives an answer below 1 is drawn again.
+    """
+    rng = np.random.RandomState(seed)
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while len(rows) < n:
+        name, n_ops, template = PROBE_TEMPLATES[len(rows) % len(PROBE_TEMPLATES)]
+        question, answer = template(rng)
+        if question in seen or answer < 1:
+            continue
+        seen.add(question)
+        rows.append(
+            {
+                "id": f"probe-{len(rows):05d}",
+                "template": name,
+                "n_ops": n_ops,
+                "question": question,
+                "target": str(answer),
+            }
+        )
+    return rows
+
+
+def write_probe(path: Path = PROBE_PATH) -> bool:
+    """Write probe.jsonl if missing; True when written, False when an identical file exists.
+
+    An existing file that differs is never replaced, for the same reason as the splits.
+    """
+    rows = build_probe()
+    if path.exists():
+        if read_jsonl(path) == rows:
+            return False
+        raise FileExistsError(
+            f"{path} exists and differs from a fresh build; it is never regenerated"
+        )
+    write_jsonl(path, rows)
+    return True
+
+
+def load_probe_rows(path: Path = PROBE_PATH, subset: int | None = None) -> list[dict[str, Any]]:
+    """The probe set as PreparedRows (id, prompt, target), with its size and ids checked."""
+    source = read_jsonl(path)
+    if len(source) != N_PROBE or [row["id"] for row in source] != [
+        f"probe-{i:05d}" for i in range(N_PROBE)
+    ]:
+        raise ValueError(f"{path}: expected {N_PROBE} rows with ids probe-00000 onward")
+    if subset is not None:
+        source = source[:subset]
+    return [
+        {"id": row["id"], "prompt": build_prompt(row["question"]), "target": row["target"]}
+        for row in source
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Write data/splits.json once, or check the committed file with --check."""
+    """Write data/splits.json (or data/probe.jsonl with --probe) once, or check it with --check."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="compare the file with a fresh build")
-    parser.add_argument("--path", type=Path, default=SPLITS_PATH, help="splits file location")
+    parser.add_argument(
+        "--probe", action="store_true", help="work on the probe set, not the splits"
+    )
+    parser.add_argument("--path", type=Path, help="file location (default: the committed file)")
     args = parser.parse_args(argv)
     setup_logging()
     set_seed(SPLIT_SEED)
+    if args.probe:
+        return _probe_main(args.path or PROBE_PATH, check=args.check)
+    args.path = args.path or SPLITS_PATH
     if args.check:
         matches = args.path.is_file() and read_json(args.path) == build_splits()
         LOGGER.info("%s %s a fresh build", args.path, "matches" if matches else "does NOT match")
@@ -220,6 +435,18 @@ def main(argv: list[str] | None = None) -> int:
         len(splits["train"]),
         len(splits["validation"]),
     )
+    return 0
+
+
+def _probe_main(path: Path, *, check: bool) -> int:
+    """Write the probe file once, or compare it with a fresh build."""
+    if check:
+        matches = path.is_file() and read_jsonl(path) == build_probe()
+        LOGGER.info("%s %s a fresh build", path, "matches" if matches else "does NOT match")
+        return 0 if matches else 1
+    written = write_probe(path)
+    rows = load_probe_rows(path)
+    LOGGER.info("%s %s: %d problems", path, "written" if written else "already present", len(rows))
     return 0
 
 
