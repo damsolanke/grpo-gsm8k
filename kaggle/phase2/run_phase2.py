@@ -1,0 +1,599 @@
+"""Phase 2 on one Kaggle T4: the remaining training runs and every score the results table needs.
+
+Kaggle runs this as a script kernel with three inputs attached: the private dataset
+adesolanke/grpo-gsm8k-code, the output of the Phase 1 kernel (GRPO seed 1 and the untuned scores),
+and, from the second session on, this kernel's own earlier output. It reuses the stage helpers of
+kaggle/run_phase1.py, which it loads from the attached code.
+
+The work is the list PLAN, in order: score GRPO seed 1 on the test split, train GRPO seeds 2 and 3,
+time and train the three SFT seeds, train the three ablations, score the probe set, and take the
+maj@8 votes. Every job is skipped when its result already exists, so a new session continues where
+the last one stopped. A job starts only when its estimate fits into what is left of SESSION_HOURS,
+and a training job only when the output folder has room for its weights. SESSION_HOURS therefore
+caps how much of the weekly GPU quota one session can take.
+
+A run that goes out of GPU memory restarts from step 0 with its -ga2 config. A finished run keeps
+best/ and loses its checkpoints. Earlier outputs are read in place: only logs, scores, the weights
+of unfinished runs, and the two seed-1 best/ folders (for maj@8 and the demo) are copied forward,
+which keeps each session's output under Kaggle's 20 GB limit.
+
+The kernel always ends normally. grpo-gsm8k/results/phase2_status.json lists every session and
+job, and the end of the log prints the summary table.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+WORK = Path("/kaggle/working")
+INPUT = Path("/kaggle/input")
+REPO = WORK / "grpo-gsm8k"
+TARBALL = "grpo-gsm8k-code.tar.gz"
+PHASE1_RUNNER = Path("kaggle") / "run_phase1.py"
+SEARCH_DEPTH = 6
+BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+UNTUNED = "untuned"
+EXIT_OOM = 2
+# Hours of GPU session this run may use. Kaggle stops a session at 12 hours, and a session it stops
+# may keep no output, so the last job has to end well before that. The margin covers a run that
+# takes longer than its estimate. A lower number here leaves weekly quota for other work.
+SESSION_HOURS = 10.5
+# Kaggle keeps at most 20 GB of output. A training run needs room for one checkpoint (5.9 GB with
+# optimizer state) and its best/ weights (2 GB).
+OUTPUT_LIMIT_GB = 19.0
+TRAINING_OUTPUT_GB = 8.0
+WEIGHT_DIRS = ("checkpoints", "best", "best.tmp", "best.old")
+# Seed-1 weights are needed again for maj@8 and the demo, so they are copied into every output.
+KEEP_BEST = ("grpo-g8-s1", "grpo-g8-ga2-s1", "sft-s1", "sft-ga2-s1")
+GRPO_SEED1 = "grpo-g8-s1"
+SFT_TIMING_RUN = "sft-timing-s1"
+# Estimates in hours, used only to decide whether a job still fits into the session. GRPO and
+# scoring times were measured in Phase 1 (3.39 h for 300 steps, 15.9 min for the test split).
+HOURS = {"grpo": 3.6, "sft": 1.6, "timing": 0.1, "test": 0.3, "probe": 0.15, "maj8": 2.6}
+# The KL ablation also runs a frozen reference model on every step, which Phase 1 did not time.
+EXTRA_HOURS = {"grpo-g8-kl-s1": 0.8}
+# Summary files of the full passes: test_step150.json, probe_step150.json, test_step150_maj8.json
+SCORE_FILES = {
+    "test": re.compile(r"test_step\d+\.json"),
+    "probe": re.compile(r"probe_step\d+\.json"),
+    "maj8": re.compile(r"test_step\d+_maj8\.json"),
+}
+
+LOGGER = logging.getLogger("phase2")
+
+
+@dataclass(frozen=True)
+class Job:
+    """One unit of work. `run` is a run id, or for training jobs the id of the batch-32 run."""
+
+    kind: str  # train, timing, score, probe, maj8
+    run: str
+    method: str = ""
+    config: str = ""
+    fallback: str = ""
+    seed: int = 1
+
+    @property
+    def name(self) -> str:
+        """Label used in logs and in the status file."""
+        return f"{self.kind} {self.run}"
+
+
+def train(method: str, stem: str, seed: int) -> Job:
+    """A training job for configs/<stem>.yaml with its out-of-memory fallback configs/<stem>-ga2."""
+    return Job(
+        "train",
+        f"{stem}-s{seed}",
+        method=method,
+        config=f"configs/{stem}.yaml",
+        fallback=f"configs/{stem}-ga2.yaml",
+        seed=seed,
+    )
+
+
+PLAN: tuple[Job, ...] = (
+    Job("score", GRPO_SEED1),
+    Job("probe", UNTUNED),
+    train("grpo", "grpo-g8", 2),
+    train("grpo", "grpo-g8", 3),
+    Job("timing", SFT_TIMING_RUN, method="sft", config="configs/sft-timing.yaml"),
+    train("sft", "sft", 1),
+    train("sft", "sft", 2),
+    train("sft", "sft", 3),
+    train("grpo", "grpo-g4", 1),
+    train("grpo", "grpo-g8-kl", 1),
+    train("grpo", "grpo-g8-format", 1),
+    Job("maj8", UNTUNED),
+    Job("maj8", GRPO_SEED1),
+    Job("maj8", "sft-s1"),
+)
+
+
+class Status:
+    """Job outcomes for every session, saved after each change."""
+
+    def __init__(self) -> None:
+        """Load earlier sessions from a restored status file and open a new one."""
+        self.started = time.monotonic()
+        self.session: dict[str, Any] = {"started": now(), "jobs": [], "outcome": "running"}
+        self.earlier: list[dict[str, Any]] = []
+
+    def path(self) -> Path:
+        """Inside the repo's results/ once the code is unpacked, else at the top of the output."""
+        if REPO.is_dir():
+            return REPO / "results" / "phase2_status.json"
+        return WORK / "phase2_status.json"
+
+    def load_earlier(self) -> None:
+        """Keep the sessions recorded by earlier versions of this kernel."""
+        path = REPO / "results" / "phase2_status.json"
+        if path.is_file():
+            self.earlier = json.loads(path.read_text(encoding="utf-8")).get("sessions", [])
+
+    def hours(self) -> float:
+        """Hours since this session started."""
+        return (time.monotonic() - self.started) / 3600
+
+    def record(self, name: str, outcome: str, seconds: float, **detail: Any) -> None:
+        """Add one job or stage outcome and save."""
+        self.session["jobs"].append(
+            {"name": name, "outcome": outcome, "minutes": round(seconds / 60, 1), **detail}
+        )
+        self.save()
+
+    def save(self) -> None:
+        """Write every session atomically."""
+        path = self.path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        body = {"sessions": [*self.earlier, self.session]}
+        tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def now() -> str:
+    """UTC timestamp for records."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+
+
+def setup_logging() -> None:
+    """Timestamped runner log lines to stdout and to /kaggle/working/phase2.log."""
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    stream = logging.StreamHandler(sys.stdout)
+    stream.setFormatter(formatter)
+    root.addHandler(stream)
+    WORK.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(WORK / "phase2.log", mode="a", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+
+def input_folders() -> list[Path]:
+    """Every folder under /kaggle/input down to a fixed depth (attached inputs can be symlinks)."""
+    folders = []
+    for dirpath, dirnames, _ in os.walk(INPUT, followlinks=True):
+        folder = Path(dirpath)
+        if len(folder.relative_to(INPUT).parts) >= SEARCH_DEPTH:
+            dirnames[:] = []
+        folders.append(folder)
+    return sorted(folders)
+
+
+def load_phase1_helpers() -> ModuleType:
+    """Import kaggle/run_phase1.py from the attached code, for its stage helpers.
+
+    The dataset holds either the tarball or the folder Kaggle unpacked it into. Earlier kernel
+    outputs hold code copies too, so the dataset's own copy goes first.
+    """
+    folders = input_folders()
+    copies = [f / PHASE1_RUNNER for f in folders if (f / PHASE1_RUNNER).is_file()]
+    copies.sort(key=lambda path: "grpo-gsm8k-code" not in str(path))
+    tarballs = [f / TARBALL for f in folders if (f / TARBALL).is_file()]
+    if tarballs:
+        scratch = Path(tempfile.mkdtemp(prefix="phase1-runner-"))
+        with tarfile.open(tarballs[0]) as archive:
+            member = archive.getmember(f"grpo-gsm8k/{PHASE1_RUNNER.as_posix()}")
+            archive.extract(member, scratch, filter="data")
+        source = scratch / "grpo-gsm8k" / PHASE1_RUNNER
+    elif copies:
+        source = copies[0]
+    else:
+        raise RuntimeError(f"no copy of {PHASE1_RUNNER} or {TARBALL} under {INPUT}")
+    spec = importlib.util.spec_from_file_location("run_phase1", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve the module through sys.modules while the class is being built
+    sys.modules["run_phase1"] = module
+    spec.loader.exec_module(module)
+    LOGGER.info("stage helpers loaded from %s", source)
+    return module
+
+
+def read_json(path: Path) -> Any:
+    """Parse a JSON file, or None when it does not exist."""
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def has_weights(run_dir: Path) -> bool:
+    """True when a run folder holds a complete best/ (weights and its score)."""
+    best = run_dir / "best"
+    return (best / "model.safetensors").is_file() and (best / "score.json").is_file()
+
+
+def restore_outputs() -> dict[str, Path]:
+    """Bring earlier results into the working folder and say where each run's best/ can be read.
+
+    Logs, configs, and scores of every run are copied, along with results/. Weights are copied only
+    for runs that have not finished (they resume from their checkpoint) and for the seed-1 runs in
+    KEEP_BEST. Every other best/ stays in the attached input and is scored from there.
+    """
+    weights: dict[str, Path] = {}
+    for folder in input_folders():
+        if folder.name != "grpo-gsm8k" or not (folder / "runs").is_dir():
+            continue
+        for run_dir in sorted(p for p in (folder / "runs").iterdir() if p.is_dir()):
+            target = REPO / "runs" / run_dir.name
+            if run_dir.name == "failed":
+                shutil.copytree(run_dir, target, dirs_exist_ok=True)
+                continue
+            if not (run_dir / "finished.json").is_file():
+                skip: tuple[str, ...] = ()  # resumes from its checkpoint
+            elif run_dir.name in KEEP_BEST:
+                skip = tuple(name for name in WEIGHT_DIRS if name != "best")
+            else:
+                skip = WEIGHT_DIRS
+            shutil.copytree(
+                run_dir, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*skip)
+            )
+            if has_weights(run_dir):
+                weights[run_dir.name] = run_dir / "best" if "best" in skip else target / "best"
+        if (folder / "results").is_dir():
+            shutil.copytree(folder / "results", REPO / "results", dirs_exist_ok=True)
+        LOGGER.info("restored earlier results from %s", folder)
+    return weights
+
+
+class Runner:
+    """Runs the plan inside one session's time and output budget."""
+
+    def __init__(self, base: ModuleType, env: dict[str, str], status: Status) -> None:
+        """Keep the Phase 1 helpers, the stage environment, and the status record."""
+        self.base = base
+        self.env = env
+        self.status = status
+        self.weights: dict[str, Path] = {}
+
+    # ----- where things are -------------------------------------------------------------------
+
+    def run_dir(self, run_id: str) -> Path:
+        """A run's folder in the working copy of the repo."""
+        return REPO / "runs" / run_id
+
+    def finished_run(self, job: Job) -> str | None:
+        """Run id that finished for a training job: the batch-32 run or its -ga2 fallback."""
+        for run_id in (job.run, fallback_run(job)):
+            if run_id and (self.run_dir(run_id) / "finished.json").is_file():
+                return run_id
+        return None
+
+    def best(self, run_id: str) -> Path | None:
+        """Folder holding a run's best weights, in the working folder or an attached input."""
+        local = self.run_dir(run_id)
+        if has_weights(local):
+            return local / "best"
+        return self.weights.get(run_id)
+
+    def scored(self, run_id: str, what: str) -> bool:
+        """Whether a run already has its greedy test score, probe score, or maj@8 vote."""
+        return self.latest_summary(run_id, what) is not None
+
+    # ----- deciding ---------------------------------------------------------------------------
+
+    def done(self, job: Job) -> bool:
+        """True when nothing is left to do for a job."""
+        if job.kind == "train":
+            run_id = self.finished_run(job)
+            return bool(run_id) and self.scored(run_id, "test") and self.scored(run_id, "probe")
+        if job.kind == "timing":
+            return (self.run_dir(job.run) / "finished.json").is_file()
+        if job.kind == "score":
+            return self.scored(job.run, "test") and self.scored(job.run, "probe")
+        if job.kind == "probe":
+            return self.scored(job.run, "probe")
+        return self.scored(job.run, "maj8")
+
+    def blocked(self, job: Job) -> str | None:
+        """Why a job cannot start yet, or None."""
+        if job.kind in ("score", "maj8") and job.run != UNTUNED and self.best(job.run) is None:
+            return f"no best/ weights for {job.run} yet"
+        if job.kind == "train" and job.method == "sft":
+            if not (self.run_dir(SFT_TIMING_RUN) / "finished.json").is_file():
+                return "the SFT timing run has not finished"
+            if read_json(self.run_dir(GRPO_SEED1) / "timing.json") is None:
+                return f"{GRPO_SEED1}/timing.json is missing, so the SFT time cap is unknown"
+        return None
+
+    def estimate(self, job: Job) -> float:
+        """Hours a job should take, including the scoring that follows a training run."""
+        if job.kind == "train":
+            training = HOURS[job.method] + EXTRA_HOURS.get(job.run, 0.0)
+            return training + HOURS["test"] + HOURS["probe"]
+        if job.kind == "score":
+            return HOURS["test"] + HOURS["probe"]
+        return HOURS[job.kind]
+
+    def fits(self, job: Job) -> str | None:
+        """Why a job does not fit into this session, or None when it does."""
+        used, needed = self.status.hours(), self.estimate(job)
+        if used + needed > SESSION_HOURS:
+            return (
+                f"{used:.1f} h used plus about {needed:.1f} h needed would pass the "
+                f"{SESSION_HOURS} h session budget"
+            )
+        if job.kind == "train" and not self.finished_run(job):
+            size = self.base.folder_gb(WORK)
+            if size + TRAINING_OUTPUT_GB > OUTPUT_LIMIT_GB:
+                return (
+                    f"the output is {size:.1f} GB and a training run needs {TRAINING_OUTPUT_GB} GB "
+                    f"more, past the {OUTPUT_LIMIT_GB} GB limit"
+                )
+        return None
+
+    # ----- doing ------------------------------------------------------------------------------
+
+    def stage(self, name: str, command: list[str]) -> tuple[int, float]:
+        """Run one command in the repo through the Phase 1 stage helper."""
+        return self.base.run_stage(name, [sys.executable, *command], self.env)
+
+    def train_once(self, job: Job, config: str, run_id: str) -> int:
+        """Run or resume one training config and record what it left behind."""
+        script = "train_sft.py" if job.method == "sft" else "train_grpo.py"
+        command = [script, "--config", config, "--seed", str(job.seed)]
+        if job.method == "sft" and job.kind == "train":
+            fit_hours = read_json(self.run_dir(GRPO_SEED1) / "timing.json")["train_hours"]
+            command += ["--fit-hours", str(fit_hours), "--timing-run", f"runs/{SFT_TIMING_RUN}"]
+        code, seconds = self.stage(run_id, command)
+        run_dir = self.run_dir(run_id)
+        best = read_json(run_dir / "best" / "score.json") or {}
+        timing = read_json(run_dir / "timing.json") or {}
+        outcome = "ok" if code == 0 else "OOM" if code == EXIT_OOM else f"failed (exit code {code})"
+        self.status.record(
+            f"train {run_id}",
+            outcome,
+            seconds,
+            best_step=best.get("step"),
+            best_acc_flex=best.get("acc_flex"),
+            train_hours=timing.get("train_hours"),
+            peak_reserved_gb=self.base.run_peak_gb(run_dir),
+        )
+        return code
+
+    def run_train(self, job: Job) -> None:
+        """Train a run (with its out-of-memory fallback), drop its checkpoints, and score it."""
+        run_id = self.finished_run(job)
+        if run_id is None:
+            run_id = self.train_with_fallback(job)
+        if run_id is None:
+            return
+        checkpoints = self.run_dir(run_id) / "checkpoints"
+        if checkpoints.is_dir():
+            shutil.rmtree(checkpoints)
+            LOGGER.info("%s finished; its checkpoints are deleted and best/ is kept", run_id)
+        self.run_score(run_id)
+
+    def train_with_fallback(self, job: Job) -> str | None:
+        """Run id that finished training in this session, or None when none did."""
+        fallback_id = fallback_run(job)
+        failed_before = (REPO / "runs" / "failed" / job.run).exists()
+        resumed_fallback = self.run_dir(fallback_id).is_dir()
+        if not (failed_before or resumed_fallback):
+            code = self.train_once(job, job.config, job.run)
+            if code == 0:
+                return job.run
+            if code != EXIT_OOM:
+                return None
+            kept = self.base.archive_failed_run(job.run)
+            LOGGER.warning(
+                "%s ran out of GPU memory; its logs are in %s and %s starts from step 0",
+                job.run,
+                kept,
+                fallback_id,
+            )
+            reason = self.fits(job)
+            if reason is not None:
+                self.status.record(f"train {fallback_id}", f"not started ({reason})", 0.0)
+                return None
+        code = self.train_once(job, job.fallback, fallback_id)
+        return fallback_id if code == 0 else None
+
+    def run_timing(self, job: Job) -> None:
+        """The 20-step SFT timing run."""
+        self.train_once(job, job.config, job.run)
+
+    def run_score(self, run_id: str) -> None:
+        """Greedy test score (once) and probe score for a run's best/ weights."""
+        best = self.best(run_id)
+        if best is None:
+            self.status.record(f"score {run_id}", "failed (no best/ weights)", 0.0)
+            return
+        for what, flag, key in (("test", "--final", "subsets"), ("probe", "--probe", "acc_flex")):
+            if self.scored(run_id, what):
+                continue
+            code, seconds = self.stage(
+                f"{what}-{run_id}", ["evaluate.py", "--checkpoint", str(best), flag]
+            )
+            summary = self.latest_summary(run_id, what) or {}
+            detail = (
+                {"acc_flex_1219": summary.get(key, {}).get("primary_1219", {}).get("acc_flex")}
+                if what == "test"
+                else {"probe_acc": summary.get(key)}
+            )
+            self.status.record(
+                f"{what} {run_id}", "ok" if code == 0 else "failed", seconds, **detail
+            )
+
+    def run_probe(self, job: Job) -> None:
+        """Probe score for the untuned model."""
+        code, seconds = self.stage(f"probe-{job.run}", ["evaluate.py", "--probe"])
+        summary = self.latest_summary(job.run, "probe") or {}
+        self.status.record(
+            job.name, "ok" if code == 0 else "failed", seconds, probe_acc=summary.get("acc_flex")
+        )
+
+    def run_maj8(self, job: Job) -> None:
+        """maj@8 vote on the test split for the untuned model or a run's best/ weights."""
+        command = ["evaluate.py", "--final", "--maj8"]
+        if job.run != UNTUNED:
+            command += ["--checkpoint", str(self.best(job.run))]
+        code, seconds = self.stage(f"maj8-{job.run}", command)
+        summary = self.latest_summary(job.run, "maj8") or {}
+        self.status.record(
+            job.name,
+            "ok" if code == 0 else "failed",
+            seconds,
+            maj8_1219=summary.get("subsets", {}).get("primary_1219", {}).get("acc_maj"),
+        )
+
+    def latest_summary(self, run_id: str, what: str) -> dict[str, Any] | None:
+        """Summary JSON of a run's test, probe, or maj@8 pass, when it exists."""
+        eval_dir = self.run_dir(run_id) / "eval"
+        files = sorted(
+            path for path in eval_dir.glob("*.json") if SCORE_FILES[what].fullmatch(path.name)
+        )
+        return read_json(files[-1]) if files else None
+
+    def run_plan(self) -> None:
+        """Go through the plan once, doing every job that is ready and fits."""
+        for job in PLAN:
+            if self.done(job):
+                self.status.record(job.name, "skipped (done earlier)", 0.0)
+                continue
+            reason = self.blocked(job)
+            if reason is not None:
+                self.status.record(job.name, f"waiting ({reason})", 0.0)
+                continue
+            reason = self.fits(job)
+            if reason is not None:
+                self.status.record(job.name, f"not started ({reason})", 0.0)
+                continue
+            LOGGER.info("job %s starting, about %.1f h", job.name, self.estimate(job))
+            handler = {
+                "train": self.run_train,
+                "timing": self.run_timing,
+                "score": lambda j: self.run_score(j.run),
+                "probe": self.run_probe,
+                "maj8": self.run_maj8,
+            }[job.kind]
+            handler(job)
+
+
+def fallback_run(job: Job) -> str:
+    """Run id of a training job's -ga2 fallback, or an empty string when it has none."""
+    return f"{Path(job.fallback).stem}-s{job.seed}" if job.fallback else ""
+
+
+def record_hours(status: Status, gpus: list[str]) -> None:
+    """Append this session's wall-clock GPU hours to results/t4_hours.json."""
+    if not REPO.is_dir():
+        return
+    path = REPO / "results" / "t4_hours.json"
+    hours = read_json(path) or {"sessions": []}
+    hours["sessions"].append(
+        {
+            "started": status.session["started"],
+            "ended": now(),
+            "gpus": gpus,
+            "hours": round(status.hours(), 3),
+            "phase": 2,
+            "job_minutes": {job["name"]: job["minutes"] for job in status.session["jobs"]},
+        }
+    )
+    hours["total_session_hours"] = round(sum(s["hours"] for s in hours["sessions"]), 3)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(hours, indent=2) + "\n", encoding="utf-8")
+    LOGGER.info(
+        "this session used %.2f GPU hours; all sessions %.2f",
+        status.hours(),
+        hours["total_session_hours"],
+    )
+
+
+def main() -> None:
+    """Run every job that fits and leave a status record whatever happens."""
+    setup_logging()
+    status = Status()
+    gpus: list[str] = []
+    base: ModuleType | None = None
+    try:
+        base = load_phase1_helpers()
+        base.unpack(base.find_code())
+        runner = Runner(base, base.child_env(), status)
+        runner.weights = restore_outputs()
+        status.load_earlier()
+        status.session["weights_from"] = {run: str(path) for run, path in runner.weights.items()}
+        gpus = base.gpu_inventory()
+        status.session["gpus"] = gpus
+        LOGGER.info("GPUs: %s; free disk %.1f GB", gpus, shutil.disk_usage(WORK).free / 1e9)
+        if not gpus:
+            raise base.StageError("no GPU visible; the kernel needs the T4 accelerator")
+        base.install_pins(runner.env, status)
+        code, seconds = runner.stage("pytest", ["-m", "pytest", "-q"])
+        status.record("pytest", "ok" if code == 0 else "failed", seconds)
+        if code != 0:
+            raise base.StageError("tests failed")
+        runner.run_plan()
+        code, seconds = runner.stage("report", ["evaluate.py", "--report"])
+        status.record("report", "ok" if code == 0 else "failed", seconds)
+        failed = [j["name"] for j in status.session["jobs"] if j["outcome"].startswith("failed")]
+        left = [
+            j["name"]
+            for j in status.session["jobs"]
+            if j["outcome"].startswith(("not started", "waiting"))
+        ]
+        outcome = "finished" if not failed else f"finished with failed jobs {failed}"
+        status.session["outcome"] = outcome + (f"; left for a later session {left}" if left else "")
+    except Exception as exc:
+        # Any stop or crash still has to leave the status record and the output behind.
+        stage_error = base is not None and isinstance(exc, base.StageError)
+        if stage_error:
+            LOGGER.error("stopping: %s", exc)
+        else:
+            LOGGER.exception("runner crashed")
+        status.session["outcome"] = f"stopped: {exc}" if stage_error else f"crashed: {exc!r}"
+    finally:
+        status.session["ended"] = now()
+        status.save()
+        record_hours(status, gpus)
+        if REPO.is_dir() and base is not None:
+            size = base.folder_gb(WORK)
+            log = LOGGER.warning if size > OUTPUT_LIMIT_GB else LOGGER.info
+            log("output under %s is %.1f GB", WORK, size)
+            summary = REPO / "results" / "summary.csv"
+            if summary.is_file():
+                LOGGER.info("results/summary.csv:\n%s", summary.read_text(encoding="utf-8"))
+        LOGGER.info("outcome: %s", status.session["outcome"])
+        LOGGER.info("status record: %s", status.path())
+
+
+if __name__ == "__main__":
+    main()

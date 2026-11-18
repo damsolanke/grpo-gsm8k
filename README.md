@@ -2,7 +2,7 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods and the reward-hacking watches are in as well. Still to come are the Kaggle runner for those runs and the Gradio page.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. Still to come are the Gradio page and the final figures.
 
 ## Layout
 
@@ -18,7 +18,7 @@ Phase 1 covers the fixed data splits and chat prompts, the answer parser and rew
 | `data/splits.json` | the committed split, built once and never regenerated |
 | `data/probe.jsonl` | the 500 probe problems, also built once from seed 0 |
 | `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, scoring, and the SFT step cap |
-| `kaggle/` | the Phase 1 runner for a T4 kernel and its dataset tooling |
+| `kaggle/` | the Phase 1 runner for a T4 kernel, its dataset tooling, and the Phase 2 runner in `phase2/` |
 
 ## Setup
 
@@ -128,4 +128,17 @@ Each `-ga2` config computes the loss on 16 completions at a time over 2 accumula
 
 A session that runs out of time continues in a new version with the earlier output attached as an input. Finished stages are skipped, and the GRPO run resumes from its last checkpoint and reloads `best/score.json`.
 
-Uploading `best/` weights to a private Hugging Face repository is deferred to Phase 2, because Kaggle Secrets cannot be attached to a kernel pushed through the API.
+`kaggle/phase2/run_phase2.py` runs the rest as a second private kernel, `adesolanke/grpo-gsm8k-phase2`. It attaches the same code dataset and the Phase 1 kernel's output, and from its second session on its own earlier output as well, which means adding the kernel's own id to `kernel_sources` before that push. The stage helpers come from `run_phase1.py`, loaded from the attached code.
+
+```bash
+kaggle/make_dataset.sh && kaggle datasets version -p kaggle/dist -m "<commit>"
+kaggle kernels push -p kaggle/phase2
+```
+
+Its plan is a fixed list. It scores GRPO seed 1 on the test split, trains GRPO seeds 2 and 3, times and trains the three SFT seeds, trains the three ablations, and takes the maj@8 votes for the untuned model and both seed-1 runs. Every training run is followed by its test and probe scores, and each session ends with `evaluate.py --report`. A job is skipped when its result already exists, so each new session continues where the last one stopped.
+
+A job starts only when its time estimate fits into what is left of `SESSION_HOURS`, which is 10.5 so that a slow run still ends before Kaggle's 12-hour stop. Lowering it caps how much of the weekly GPU quota one session takes. A training job also waits when the output folder has less than 8 GB of room under a 19 GB limit. The whole plan is estimated at about 35 T4 hours with these margins and should take about 31, spread over four sessions.
+
+Earlier outputs are read in place. Logs, scores, and `results/` are copied into the new output, along with the weights of unfinished runs and the two seed-1 `best/` folders that maj@8 and the demo need. Every other `best/` stays in the output of the session that trained it and is scored from the attached input. A finished run loses its checkpoints. A run that goes out of GPU memory moves its logs to `runs/failed/` and starts again from step 0 with its `-ga2` config, and any other failure is recorded and not retried. `results/phase2_status.json` lists every session and job.
+
+Uploading `best/` weights to a private Hugging Face repository is still open. Kaggle Secrets cannot be attached to a kernel pushed through the API, and no Hugging Face token is stored there, so the weights stay in the private kernel outputs for now.

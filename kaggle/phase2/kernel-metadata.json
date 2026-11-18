@@ -1,0 +1,23 @@
+{
+  "id": "adesolanke/grpo-gsm8k-phase2",
+  "title": "grpo gsm8k phase2",
+  "code_file": "run_phase2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "adesolanke/grpo-gsm8k-code"
+  ],
+  "kernel_sources": [
+    "adesolanke/grpo-gsm8k-phase1"
+  ],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}
