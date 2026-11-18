@@ -70,7 +70,7 @@ STOP_HOURS = 11.3
 MIN_STAGE_SECONDS = 300.0
 # Sessions that must already be on record when this one starts, set before each push. With fewer,
 # the output of the session before is not attached.
-EARLIER_SESSIONS = 1
+EARLIER_SESSIONS = 2
 # Kaggle keeps at most 20 GB of output, and the session disk had 20.9 GB free in Phase 1. A float32
 # checkpoint with optimizer state is 5.9 GB and best/ is 2 GB. The Trainer writes a new checkpoint
 # before it deletes the old one, so a run holds two checkpoints and best/ at its peak, 13.8 GB. The
