@@ -1,0 +1,3 @@
+# The Gradio page (demo.py) runs on the laptop only. Kaggle sessions install requirements.txt and
+# never need these.
+gradio==6.32.0

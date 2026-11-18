@@ -2,7 +2,7 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. Still to come are the Gradio page and the final figures.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. The Gradio page (`demo.py`) is in too. Still to come are the final figures.
 
 ## Layout
 
@@ -14,6 +14,7 @@ Phase 1 covers the fixed data splits and chat prompts, the answer parser and rew
 | `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, the `best/` callback, and the reward-hacking watches |
 | `train_sft.py` | the SFT baseline through `SFTTrainer`, its loss log, and the step cap |
 | `utils.py` | seeding, config schema checks, logging, versions, and result files |
+| `demo.py` | the Gradio page that shows the untuned and a trained model answering one problem side by side |
 | `configs/` | `grpo-sanity.yaml`, `grpo-g8.yaml`, the three ablations, and `sft.yaml` with its timing run, plus `-ga2` copies that split each batch in two |
 | `data/splits.json` | the committed split, built once and never regenerated |
 | `data/probe.jsonl` | the 500 probe problems, also built once from seed 0 |
@@ -95,6 +96,17 @@ The second sign is checked at every save. It compares the mean training reward o
 ## Comparing methods
 
 `python evaluate.py --report` loads no model. It reads each run's saved greedy test records and writes `results/report.json`. Every method's accuracy on the 1,219 unseen problems is given as a seed mean and standard deviation. Runs named `grpo-g8-s<seed>` or `sft-s<seed>` count toward their method, a `-ga2` fallback stands in for its original, and ablation runs are left out. Each gap between two methods carries a 95 percent paired bootstrap interval. It comes from 10,000 resamples of the problems, with correctness averaged over seeds first and each problem's two scores kept together.
+
+## Demo page
+
+`demo.py` serves a local Gradio page on the laptop. It needs gradio, which is pinned in `requirements-demo.txt` and kept out of `requirements.txt` so that Kaggle sessions never install it.
+
+```bash
+uv pip install --python .venv/bin/python -r requirements-demo.txt
+.venv/bin/python demo.py --trained runs/grpo-g8-s1/best
+```
+
+The page offers a picker with the 300 validation problems and a box for any other question. Both models answer greedily with the scoring settings, the untuned one first, and the full text of each answer is shown. A parsed answer is marked right or wrong only when the question is a validation problem word for word, since no gold answer exists for anything else. Two 300-token answers take about 17 seconds on the M4 Max through MPS. The page loads no outside fonts or scripts and asks for the light theme even when the system is in dark mode.
 
 ## Outputs
 
