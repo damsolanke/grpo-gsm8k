@@ -2,8 +2,10 @@
 
 Kaggle runs this as a script kernel with three inputs attached: the private dataset
 adesolanke/grpo-gsm8k-code, the output of the Phase 1 kernel (GRPO seed 1 and the untuned scores),
-and, from the second session on, this kernel's own earlier output. It reuses the stage helpers of
-kaggle/run_phase1.py, which it loads from the attached code.
+and, from the second session on, the output of the session before. Kaggle does not start a kernel
+that lists its own output as an input, so two kernels with this same file take turns
+(grpo-gsm8k-phase2 and grpo-gsm8k-phase2b) and each attaches the other. It reuses the stage helpers
+of kaggle/run_phase1.py, which it loads from the attached code.
 
 The work is the list PLAN, in order: score GRPO seed 1 on the test split, train GRPO seeds 2 and 3,
 time and train the three SFT seeds, train the three ablations, score the probe set, and take the
@@ -17,9 +19,9 @@ best/ and loses its checkpoints. Earlier outputs are restored whatever else happ
 that stops early still passes them on. Logs and scores are copied. Weights are read in place from
 the attached input, with two exceptions: an unfinished run brings its checkpoint along and resumes,
 and a finished run with a score or a maj@8 vote still to come has its best/ copied, because the
-next session attaches only this session's output. The session disk holds about 21 GB and a
-training run needs about 14 GB of it at its peak, so a training job starts only when that much is
-free.
+next session attaches only this session's output and not the ones before it. The session disk
+holds about 21 GB and a training run needs about 14 GB of it at its peak, so a training job starts
+only when that much is free.
 
 The kernel always ends normally, and a stage still running at STOP_HOURS is stopped so that it can.
 A session that finds fewer earlier sessions on record than EARLIER_SESSIONS stops at once instead
@@ -66,8 +68,8 @@ SESSION_HOURS = 10.5
 # keep its output. A training run stopped this way resumes from its checkpoint in a later session.
 STOP_HOURS = 11.3
 MIN_STAGE_SECONDS = 300.0
-# Sessions that must already be on record when this one starts: the kernel version minus one. With
-# fewer, an earlier output of this kernel is not attached.
+# Sessions that must already be on record when this one starts, set before each push. With fewer,
+# the output of the session before is not attached.
 EARLIER_SESSIONS = 1
 # Kaggle keeps at most 20 GB of output, and the session disk had 20.9 GB free in Phase 1. A float32
 # checkpoint with optimizer state is 5.9 GB and best/ is 2 GB. The Trainer writes a new checkpoint

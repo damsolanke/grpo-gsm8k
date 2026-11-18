@@ -16,7 +16,7 @@
   ],
   "kernel_sources": [
     "adesolanke/grpo-gsm8k-phase1",
-    "adesolanke/grpo-gsm8k-phase2"
+    "adesolanke/grpo-gsm8k-phase2b"
   ],
   "competition_sources": [],
   "model_sources": [],

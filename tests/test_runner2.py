@@ -474,10 +474,25 @@ def test_plan_covers_the_spec(phase2: ModuleType) -> None:
     assert phase2.PLAN[0] == phase2.Job("score", "grpo-g8-s1")
     assert phase2.SESSION_HOURS <= phase2.MAX_SESSION_HOURS and phase2.OUTPUT_LIMIT_GB < 20
     assert phase2.MAX_SESSION_HOURS < phase2.STOP_HOURS < 12.0
-    # From its second version on the kernel has to attach its own earlier output.
-    metadata = json.loads((REPO_ROOT / "kaggle/phase2/kernel-metadata.json").read_text())
-    assert (metadata["id"] in metadata["kernel_sources"]) == (phase2.EARLIER_SESSIONS >= 1)
-    assert "adesolanke/grpo-gsm8k-phase1" in metadata["kernel_sources"]
+
+
+def test_the_two_kernels_attach_each_other_and_never_themselves() -> None:
+    """Kaggle does not start a kernel that lists itself, so each kernel lists the other one."""
+    first = json.loads((REPO_ROOT / "kaggle/phase2/kernel-metadata.json").read_text())
+    second = json.loads((REPO_ROOT / "kaggle/phase2b/kernel-metadata.json").read_text())
+    assert (first["id"], second["id"]) == (
+        "adesolanke/grpo-gsm8k-phase2",
+        "adesolanke/grpo-gsm8k-phase2b",
+    )
+    assert first["kernel_sources"] == ["adesolanke/grpo-gsm8k-phase1", second["id"]]
+    assert second["kernel_sources"] == ["adesolanke/grpo-gsm8k-phase1", first["id"]]
+    for metadata, folder in ((first, "kaggle/phase2"), (second, "kaggle/phase2b")):
+        code = (REPO_ROOT / folder / metadata["code_file"]).resolve()
+        assert code == (REPO_ROOT / "kaggle/phase2/run_phase2.py").resolve()  # one runner file
+        assert metadata["is_private"] and metadata["enable_gpu"] and metadata["enable_internet"]
+        assert metadata["dataset_sources"] == ["adesolanke/grpo-gsm8k-code"]
+    same = set(first) - {"id", "title", "code_file", "kernel_sources"}
+    assert {key: first[key] for key in same} == {key: second[key] for key in same}
 
 
 def test_estimates_leave_room_before_the_twelve_hour_stop(
