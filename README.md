@@ -1,6 +1,6 @@
 # GRPO on GSM8K with Qwen2.5-0.5B-Instruct
 
-This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
+This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification submitted for the course, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
 Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. The Gradio page (`demo.py`) is in too. Still to come are the final figures.
 
@@ -32,11 +32,13 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/black --check -l 100 . && .venv/bin/ruff check .
 ```
 
+The commands in the rest of this file assume that environment is active (`source .venv/bin/activate`).
+
 ## Data
 
 GSM8K comes from the Hugging Face Hub (`openai/gsm8k`, config `main`), pinned to revision `740312a`. With seed 0, `data.py` holds out 300 of the 7,473 training problems for validation and keeps 7,173 for training. Seed 0 is fixed in the code, whatever `--seed` a run uses. Row ids look like `train-00042`, and `python data.py --check` confirms that `data/splits.json` still matches a fresh build.
 
-Each prompt is the Qwen chat template applied to one fixed system message and the unchanged question. The system message reads "Reason step by step, then give the final answer on the last line as: #### <number>".
+Each prompt is the Qwen chat template applied to one fixed system message and the unchanged question. The system message reads `Reason step by step, then give the final answer on the last line as: #### <number>`.
 
 Only `evaluate.py --final` can open the test split. Any other call raises `PermissionError` before a file is read. October pilots already scored test problems 0 to 99, so headline numbers come from the other 1,219 (`test-00100` to `test-01318`).
 
@@ -67,7 +69,7 @@ A run id is the config file name plus the seed, such as `grpo-g8-s1`. Any change
 
 Startup checks every config against the schema and stops with a message naming each missing, unknown, or mistyped key. YAML reads `3e-6` as a string, so learning rates are written `3.0e-6`. Both `bf16` and `fp16` must be present and false, since TRL 1.16.0 turns bf16 on when it is unset and the T4 cannot run that path. `train_grpo.py` sets the seed, the output folder, `save_total_limit=1`, float32 weights through `model_init_kwargs`, the reward weights, and `eval_strategy="no"` itself and rejects them in YAML. Every other option stays at the TRL 1.16.0 default, including `loss_type="dapo"`, `scale_rewards="group"`, gradient checkpointing on, and sampling at temperature 1.0.
 
-Exit codes are 0 for success, 1 for a config error, 2 for out of memory (logged with the batch settings, never retried), 3 when training stops on a NaN or on a mean completion length under 20 tokens for 20 straight steps, and 4 when the sanity run fails its criterion.
+The training scripts exit with 0 for success, 1 for a config error, 2 for out of memory (logged with the batch settings, never retried), 3 when training stops on a NaN or on a mean completion length under 20 tokens for 20 straight steps, and 4 when the sanity run fails its criterion.
 
 ## Ablations
 
@@ -136,7 +138,7 @@ kaggle kernels push -p kaggle
 
 First the runner unpacks the code into `/kaggle/working/grpo-gsm8k` and installs the pinned versions wherever the image differs. Then it runs pytest, scores the untuned model on validation, and runs the sanity config, stopping there unless mean reward over steps 21 to 30 beats steps 1 to 10 by at least 0.15. After that come the 300-step run with validation every 50 steps and a single test-split score for the untuned model. Scoring GRPO on test waits for Phase 2, so no checkpoint choice ever sees test data. Each stage runs on GPU 0 in its own process, and the kernel always finishes normally so its output is kept. `results/phase1_status.json` records each stage, and `results/t4_hours.json` records the GPU hours.
 
-Each `-ga2` config computes the loss on 16 completions at a time over 2 accumulation steps, so every optimizer step still sees the same 4 prompts and 32 completions. Kaggle runs switch to them when the batch-32 sanity run runs out of T4 memory, when it passes but reserves more than 13.5 GB, or when `grpo-g8` itself runs out of memory. In that last case the batch-32 logs move to `runs/failed/` and `grpo-g8-ga2-s1` starts again from step 0, provided the session's 11.5-hour budget still covers it. Whichever path ran, and why, ends up in the status file.
+Each GRPO `-ga2` config computes the loss on 16 completions at a time over 2 accumulation steps, so every optimizer step still sees the same 32 completions, from 4 prompts in groups of 8 or from 8 prompts in groups of 4. `sft-ga2.yaml` does the same with 8 examples at a time. Kaggle runs switch to them when the batch-32 sanity run runs out of T4 memory, when it passes but reserves more than 13.5 GB, or when `grpo-g8` itself runs out of memory. In that last case the batch-32 logs move to `runs/failed/` and `grpo-g8-ga2-s1` starts again from step 0, provided the session's 11.5-hour budget still covers it. Whichever path ran, and why, ends up in the status file.
 
 A session that runs out of time continues in a new version with the earlier output attached as an input. Finished stages are skipped, and the GRPO run resumes from its last checkpoint and reloads `best/score.json`.
 
@@ -147,12 +149,12 @@ kaggle/make_dataset.sh && kaggle datasets version -p kaggle/dist -m "<commit>"
 kaggle kernels push -p kaggle/phase2
 ```
 
-Its plan is a fixed list. It scores GRPO seed 1 on the test split, trains GRPO seeds 2 and 3, times and trains the three SFT seeds, trains the three ablations, and takes the maj@8 votes for the untuned model and both seed-1 runs. Every training run is followed by its test and probe scores, and each session ends with `evaluate.py --report`. A job is skipped when its result already exists, so each new session continues where the last one stopped.
+Its plan is a fixed list. It scores GRPO seed 1 on the test split and the probe set, scores the untuned model on the probe set, trains GRPO seeds 2 and 3, times and trains the three SFT seeds, trains the three ablations, and takes the maj@8 votes for the untuned model and both seed-1 runs. Every training run is followed by its test and probe scores, and each session ends with `evaluate.py --report`. A job is skipped when its result already exists, so each new session continues where the last one stopped.
 
 A job starts only when its time estimate fits into what is left of `SESSION_HOURS`, which is 10.5 so that a slow run still ends before Kaggle's 12-hour stop. Lowering it caps how much of the weekly GPU quota one session takes. An SFT run is estimated from its timing run, and until that exists from its cap of one GRPO run's time. A stage still running 11.3 hours into the session is stopped, so the kernel closes by itself and keeps its output. A training run stopped that way resumes from its checkpoint in the next session.
 
-Disk space is the tighter limit. The session disk had 20.9 GB free in Phase 1. A float32 checkpoint with optimizer state is 5.9 GB and `best/` is 2 GB, and the Trainer writes a new checkpoint before it deletes the old one, so a training run holds 13.8 GB at its peak. A training job therefore starts only when 15.5 GB are free, which allows three training runs in a session when no other weights are kept. The whole plan should take about 32 T4 hours over four sessions.
+Disk space is the tighter limit. The session disk had 20.9 GB free in Phase 1. A float32 checkpoint with optimizer state is 5.9 GB and `best/` is 2 GB, and the Trainer in transformers 5.16.1 writes a new checkpoint before it deletes the old one. By that arithmetic a training run holds 13.8 GB at its peak, a figure worked out from file sizes and not yet measured on Kaggle. A training job therefore starts only when 15.5 GB are free, which allows three training runs in a session when no other weights are kept. A simulation of the plan with Phase 1 timings puts it at about 32 T4 hours over four sessions.
 
-Earlier outputs are restored whatever else happens, so a session that stops early still passes them on. Logs, scores, and `results/` are copied. Weights are read in place from the attached input, with two exceptions. An unfinished run brings its checkpoint and `best/` along and resumes. A finished run that still has a score or its maj@8 vote to come has its `best/` copied into the new output, because the next session attaches only the newest output of this kernel. A finished run loses its checkpoints. A run that goes out of GPU memory moves its logs to `runs/failed/` and starts again from step 0 with its `-ga2` config, and any other failure is recorded and not retried. `results/phase2_status.json` lists every session and job.
+Earlier outputs are restored whatever else happens, so a session that stops early still passes them on. Logs, scores, and `results/` are copied. Weights are read in place from the attached input, with two exceptions. An unfinished run brings its checkpoint and `best/` along and resumes. A finished run that still has a score or its maj@8 vote to come has its `best/` copied into the new output, because the next session attaches only the newest output of this kernel. A finished run loses its checkpoints. A run that goes out of GPU memory moves its logs to `runs/failed/` and starts again from step 0 with its `-ga2` config, and any other failure is recorded and not retried in that session. `results/phase2_status.json` lists every session and job.
 
 Uploading `best/` weights to a private Hugging Face repository is still open. Kaggle Secrets cannot be attached to a kernel pushed through the API, and no Hugging Face token is stored there, so the weights stay in the private kernel outputs for now.
