@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -278,6 +279,8 @@ def test_a_stage_past_its_time_limit_is_stopped(
 ) -> None:
     """A command that would run for a minute is ended after its one-second limit."""
     runner.REPO.mkdir(parents=True, exist_ok=True)
+    # Short waits, so the test is quick even where the interrupt signal is ignored.
+    monkeypatch.setattr(runner, "STOP_STEPS", ((signal.SIGINT, 3), (signal.SIGTERM, 5)))
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
     code, seconds = runner.run_stage("sleeper", sleeper, dict(os.environ), timeout=1.0)
     assert code != 0 and seconds < 30

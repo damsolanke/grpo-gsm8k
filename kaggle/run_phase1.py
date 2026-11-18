@@ -69,6 +69,9 @@ DEFAULT_VALIDATION_SECONDS = 300.0
 CHECKPOINT_SECONDS = 60.0
 STARTUP_SECONDS = 120.0
 FAILED_DIR = "failed"
+# How a stage past its time limit is stopped: each signal and the seconds it is given to work. An
+# interrupt lets a training script record its session first, but a process can be set to ignore it.
+STOP_STEPS = ((signal.SIGINT, 120), (signal.SIGTERM, 30))
 WEIGHT_DIRS = ("checkpoints", "best", "best.tmp", "best.old")
 
 LOGGER = logging.getLogger("phase1")
@@ -254,7 +257,7 @@ def child_env() -> dict[str, str]:
 def stop_process(process: subprocess.Popen[str], name: str) -> None:
     """End a stage that passed its time limit: interrupt it, then terminate, then kill."""
     LOGGER.error("stage %s passed its time limit and is being stopped", name)
-    for stop, patience in ((signal.SIGINT, 120), (signal.SIGTERM, 30)):
+    for stop, patience in STOP_STEPS:
         process.send_signal(stop)
         try:
             process.wait(timeout=patience)
