@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 import tarfile
 from pathlib import Path
@@ -94,7 +95,9 @@ def fake_stages(
     outcomes = outcomes or {}
     commands: list[list[str]] = []
 
-    def run_stage(name: str, command: list[str], env: dict[str, str]) -> tuple[int, float]:
+    def run_stage(
+        name: str, command: list[str], env: dict[str, str], timeout: float | None = None
+    ) -> tuple[int, float]:
         """Act out one stage by its name: a training run id or a scoring pass."""
         commands.append(command[1:])
         runs = phase2.REPO / "runs"
@@ -118,6 +121,8 @@ def fake_stages(
             return phase2.EXIT_OOM, 600.0
         if outcome == "CRASH":
             return 1, 60.0
+        if outcome in ("USAGE", "STOPPED"):
+            return (phase2.EXIT_OOM if outcome == "USAGE" else -2), 60.0
         if "timing" in name:
             # The timing run saves nothing but its step log.
             write(run_dir / "finished.json", {"step": 20})
@@ -166,14 +171,17 @@ def test_helpers_load_from_the_tarball_or_the_unpacked_dataset(
         phase2.load_phase1_helpers()
 
 
-def test_restore_copies_logs_and_only_the_weights_of_unfinished_runs(
+def test_restore_copies_logs_and_only_the_weights_a_later_session_needs(
     phase2: ModuleType, tmp_path: Path
 ) -> None:
-    """Finished runs keep their weights in the input; an unfinished run brings its own along."""
+    """Scored runs keep their weights in the input; unfinished and unscored runs bring theirs."""
     phase1 = phase1_output(tmp_path / "input")
     earlier = tmp_path / "input" / "grpo-gsm8k-phase2" / "grpo-gsm8k" / "runs"
     leave_finished_run(earlier / "grpo-g8-s2", checkpoint=False)
     write(earlier / "grpo-g8-s2" / "eval" / "test_step150.json", {"subsets": {}})
+    write(earlier / "grpo-g8-s2" / "eval" / "probe_step150.json", {"acc_flex": 0.5})
+    leave_finished_run(earlier / "grpo-g8-s3")  # trained, and its session ended before scoring
+    write(earlier / "grpo-sanity-s1" / "checkpoints" / "checkpoint-30" / "optimizer.pt")
     write(earlier / "grpo-g4-s1" / "checkpoints" / "checkpoint-100" / "optimizer.pt")
     write(earlier / "grpo-g4-s1" / "best" / "model.safetensors")
     write(earlier / "grpo-g4-s1" / "best" / "score.json", {"step": 100})
@@ -187,12 +195,16 @@ def test_restore_copies_logs_and_only_the_weights_of_unfinished_runs(
     assert (runs / "grpo-g8-s1" / "timing.json").is_file()
     assert (runs / "grpo-g8-s2" / "eval" / "test_step150.json").is_file()
     assert not (runs / "grpo-g8-s2" / "best").exists()
+    assert (runs / "grpo-g8-s3" / "best" / "model.safetensors").is_file()
+    assert not (runs / "grpo-g8-s3" / "checkpoints").exists()
     assert (runs / "grpo-g4-s1" / "checkpoints" / "checkpoint-100" / "optimizer.pt").is_file()
+    assert not (runs / "grpo-sanity-s1" / "checkpoints").exists()  # not a planned run
     assert (runs / "failed" / "grpo-g8-kl-s1" / "train.log").is_file()
     assert (runs / "untuned" / "eval" / "test_step0.json").is_file()
     assert weights == {
         "grpo-g8-s1": phase1 / "grpo-g8-s1" / "best",
         "grpo-g8-s2": earlier / "grpo-g8-s2" / "best",
+        "grpo-g8-s3": runs / "grpo-g8-s3" / "best",
         "grpo-g4-s1": runs / "grpo-g4-s1" / "best",
     }
     assert (phase2.REPO / "results" / "summary.csv").is_file()
@@ -328,27 +340,27 @@ def test_a_crashed_run_is_not_retried_or_scored(
 def test_training_waits_when_the_disk_cannot_hold_its_peak(
     phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With 16 GB free a training run could fill the disk, so only scoring and votes run."""
+    """With 15 GB free a training run could fill the disk, so only scoring and votes run."""
     phase1_output(tmp_path / "input")
     monkeypatch.setattr(phase2, "SESSION_HOURS", 1000.0)
-    monkeypatch.setattr(phase2, "free_gb", lambda path: 16.0)
+    monkeypatch.setattr(phase2, "free_gb", lambda path: 15.0)
     monkeypatch.setattr(base, "folder_gb", lambda path: 0.0)
     commands = fake_stages(phase2, base, monkeypatch)
     runner = runner_for(phase2, base)
     runner.run_plan()
     outcomes = outcomes_of(runner)
     assert outcomes["train grpo-g8-s2"] == (
-        "not started (only 16.0 GB of disk is free and a training run needs 17.5 GB at its peak)"
+        "not started (only 15.0 GB of disk is free and a training run needs 15.5 GB at its peak)"
     )
     assert outcomes["test grpo-g8-s1"] == "ok" and outcomes["maj8 grpo-g8-s1"] == "ok"
     assert outcomes["train sft-timing-s1"] == "ok"
     assert not any(c[0].startswith("train_") and "timing" not in c[2] for c in commands)
 
 
-def test_a_session_trains_two_runs_before_the_disk_is_too_full(
+def test_a_session_trains_three_runs_before_the_disk_is_too_full(
     phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each finished run leaves 2 GB of weights, so the third training run of a session waits."""
+    """Each finished run leaves 2 GB of weights, so the fourth training run of a session waits."""
     phase1_output(tmp_path / "input")
     monkeypatch.setattr(phase2, "SESSION_HOURS", 1000.0)
 
@@ -363,11 +375,11 @@ def test_a_session_trains_two_runs_before_the_disk_is_too_full(
     runner.run_plan()
     outcomes = outcomes_of(runner)
     assert outcomes["train grpo-g8-s2"] == "ok" and outcomes["train grpo-g8-s3"] == "ok"
-    assert outcomes["train sft-timing-s1"] == "ok"
-    assert outcomes["train sft-s1"] == (
-        "not started (only 16.9 GB of disk is free and a training run needs 17.5 GB at its peak)"
+    assert outcomes["train sft-timing-s1"] == "ok" and outcomes["train sft-s1"] == "ok"
+    assert outcomes["train sft-s2"] == (
+        "not started (only 14.9 GB of disk is free and a training run needs 15.5 GB at its peak)"
     )
-    assert outcomes["train grpo-g8-format-s1"].startswith("not started (only 16.9 GB")
+    assert outcomes["train grpo-g8-format-s1"].startswith("not started (only 14.9 GB")
     assert outcomes["maj8 untuned"] == "ok" and outcomes["maj8 grpo-g8-s1"] == "ok"
 
 
@@ -388,40 +400,38 @@ def test_a_resumed_run_counts_what_it_already_holds(
     runner = runner_for(phase2, base)
     runner.run_plan()
     outcomes = outcomes_of(runner)
-    assert outcomes["train grpo-g8-s2"] == "ok"  # needs 16 - 8 + 1.5 = 9.5 GB, and 12 are free
+    assert outcomes["train grpo-g8-s2"] == "ok"  # needs 14 - 8 + 1.5 = 7.5 GB, and 12 are free
     assert outcomes["train grpo-g8-s3"].startswith("not started (only 12.0 GB of disk")
 
 
-def test_seed_one_weights_are_carried_into_the_output_until_their_vote(
+def test_seed_one_weights_are_kept_in_the_output_until_their_vote(
     phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SFT seed 1 from this kernel's last session is copied forward; the Phase 1 run is not."""
+    """SFT seed 1 from this kernel's last session is copied at restore; the Phase 1 run is not."""
     phase1_output(tmp_path / "input")
     earlier = tmp_path / "input" / "grpo-gsm8k-phase2" / "grpo-gsm8k" / "runs"
     leave_finished_run(earlier / "sft-s1", step=1347, checkpoint=False)
     write(earlier / "sft-s1" / "eval" / "test_step1347.json", {"subsets": {}})
     write(earlier / "sft-s1" / "eval" / "probe_step1347.json", {"acc_flex": 0.4})
-    monkeypatch.setattr(base, "folder_gb", lambda path: 4.0)
-    runner = runner_for(phase2, base)
+    kept = phase2.REPO / "runs" / "sft-s1" / "best"
     monkeypatch.setattr(phase2, "free_gb", lambda path: 3.0)
-    runner.carry_forward()
-    assert outcomes_of(runner) == {"carry sft-s1": "failed (no room for best/)"}
+    cramped = runner_for(phase2, base)
+    assert not kept.exists() and cramped.best("sft-s1") == earlier / "sft-s1" / "best"
     monkeypatch.setattr(phase2, "free_gb", lambda path: 12.0)
-    runner.carry_forward()
-    carried = phase2.REPO / "runs" / "sft-s1" / "best"
-    assert (carried / "model.safetensors").is_file() and (carried / "score.json").is_file()
+    runner = runner_for(phase2, base)
+    assert (kept / "model.safetensors").is_file() and (kept / "score.json").is_file()
     assert not (phase2.REPO / "runs" / "grpo-g8-s1" / "best").exists()
-    assert runner.best("sft-s1") == carried
-    write(phase2.REPO / "runs" / "sft-s1" / "eval" / "test_step1347_maj8.json", {"subsets": {}})
-    again = runner_for(phase2, base)
-    again.carry_forward()
-    assert outcomes_of(again) == {}
+    assert runner.best("sft-s1") == kept
+    shutil.rmtree(kept)
+    write(earlier / "sft-s1" / "eval" / "test_step1347_maj8.json", {"subsets": {}})
+    voted = runner_for(phase2, base)
+    assert not kept.exists() and voted.best("sft-s1") == earlier / "sft-s1" / "best"
 
 
 def test_a_trained_run_from_an_earlier_session_is_only_scored(
     phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run whose session ended before scoring is scored from the attached input, not retrained."""
+    """A run whose session ended before scoring is scored from its kept weights, not retrained."""
     phase1_output(tmp_path / "input")
     earlier = tmp_path / "input" / "grpo-gsm8k-phase2" / "grpo-gsm8k" / "runs"
     leave_finished_run(earlier / "grpo-g8-s2", checkpoint=False)
@@ -429,12 +439,13 @@ def test_a_trained_run_from_an_earlier_session_is_only_scored(
     monkeypatch.setattr(base, "folder_gb", lambda path: 5.0)
     commands = fake_stages(phase2, base, monkeypatch)
     runner = runner_for(phase2, base)
+    job = next(j for j in phase2.PLAN if j.run == "grpo-g8-s2")
+    assert runner.estimate(job) == pytest.approx(0.45)  # scoring only
     runner.run_plan()
-    attached = str(earlier / "grpo-g8-s2" / "best")
-    assert ["evaluate.py", "--checkpoint", attached, "--final"] in commands
-    assert ["evaluate.py", "--checkpoint", attached, "--probe"] in commands
+    kept = str(phase2.REPO / "runs" / "grpo-g8-s2" / "best")
+    assert ["evaluate.py", "--checkpoint", kept, "--final"] in commands
+    assert ["evaluate.py", "--checkpoint", kept, "--probe"] in commands
     assert ["train_grpo.py", "--config", "configs/grpo-g8.yaml", "--seed", "2"] not in commands
-    assert not (phase2.REPO / "runs" / "grpo-g8-s2" / "best").exists()
 
 
 def test_plan_covers_the_spec(phase2: ModuleType) -> None:
@@ -462,6 +473,11 @@ def test_plan_covers_the_spec(phase2: ModuleType) -> None:
     ]
     assert phase2.PLAN[0] == phase2.Job("score", "grpo-g8-s1")
     assert phase2.SESSION_HOURS <= phase2.MAX_SESSION_HOURS and phase2.OUTPUT_LIMIT_GB < 20
+    assert phase2.MAX_SESSION_HOURS < phase2.STOP_HOURS < 12.0
+    # From its second version on the kernel has to attach its own earlier output.
+    metadata = json.loads((REPO_ROOT / "kaggle/phase2/kernel-metadata.json").read_text())
+    assert (metadata["id"] in metadata["kernel_sources"]) == (phase2.EARLIER_SESSIONS >= 1)
+    assert "adesolanke/grpo-gsm8k-phase1" in metadata["kernel_sources"]
 
 
 def test_estimates_leave_room_before_the_twelve_hour_stop(
@@ -516,6 +532,7 @@ def test_main_runs_a_whole_session_from_the_attached_inputs(
         archival.write_text("node: abc1234\n")
         archive.add(archival, arcname="grpo-gsm8k/.git_archival.txt")
     (phase2.REPO).rmdir()  # main() creates it by unpacking the code
+    monkeypatch.setattr(phase2, "EARLIER_SESSIONS", 0)
     monkeypatch.setattr(phase2, "SESSION_HOURS", 9.0)
     # Count the faked stage times as the hours used, so the budget adds up as it does on Kaggle.
     monkeypatch.setattr(
@@ -577,6 +594,7 @@ def test_main_stops_at_once_on_an_older_code_dataset(
     write(dataset / "kaggle" / "run_phase1.py", (REPO_ROOT / "kaggle/run_phase1.py").read_text())
     write(dataset / ".git_archival.txt", "node: 050c543\n")
     (phase2.REPO).rmdir()
+    monkeypatch.setattr(phase2, "EARLIER_SESSIONS", 0)
     monkeypatch.setattr(phase2, "setup_logging", lambda: None)
     monkeypatch.setattr(phase2, "load_phase1_helpers", lambda: base)
     commands = fake_stages(phase2, base, monkeypatch)
@@ -587,3 +605,266 @@ def test_main_stops_at_once_on_an_older_code_dataset(
     assert session["code_commit"] == "050c543"
     assert session["outcome"].startswith("stopped: the attached code (commit 050c543) is older")
     assert "train_sft.py" in session["outcome"]
+
+
+def test_exit_code_two_without_an_out_of_memory_record_is_a_plain_failure(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python and argparse also exit with 2, so the fallback needs the run's own record as well."""
+    phase1_output(tmp_path / "input")
+    monkeypatch.setattr(phase2, "SESSION_HOURS", 1000.0)
+    monkeypatch.setattr(base, "folder_gb", lambda path: 5.0)
+    commands = fake_stages(phase2, base, monkeypatch, {"grpo-g8-s2": "USAGE"})
+    runner = runner_for(phase2, base)
+    runner.run_plan()
+    outcomes = outcomes_of(runner)
+    assert outcomes["train grpo-g8-s2"] == "failed (exit code 2)"
+    assert not any("grpo-g8-ga2.yaml" in command for command in commands)
+    assert outcomes["train grpo-g8-s3"] == "ok"
+
+
+def test_out_of_memory_with_no_fallback_left_counts_as_failed(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The -ga2 config and the timing run have nothing to fall back to."""
+    phase1_output(tmp_path / "input")
+    monkeypatch.setattr(phase2, "SESSION_HOURS", 1000.0)
+    monkeypatch.setattr(base, "folder_gb", lambda path: 5.0)
+    out = {"grpo-g8-s2": "OOM", "grpo-g8-ga2-s2": "OOM", "sft-timing-s1": "OOM"}
+    fake_stages(phase2, base, monkeypatch, out)
+    runner = runner_for(phase2, base)
+    runner.run_plan()
+    outcomes = outcomes_of(runner)
+    assert outcomes["train grpo-g8-s2"] == "OOM"
+    assert outcomes["train grpo-g8-ga2-s2"] == "failed (out of GPU memory)"
+    assert outcomes["train sft-timing-s1"] == "failed (out of GPU memory)"
+
+
+def test_a_stage_stopped_at_the_time_limit_is_left_for_a_later_session(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stages get the time left to STOP_HOURS, and a run stopped there is not called a failure."""
+    phase1_output(tmp_path / "input")
+    limits: list[float] = []
+    monkeypatch.setattr(phase2.Status, "hours", lambda self: 9.3)
+    monkeypatch.setattr(
+        base,
+        "run_stage",
+        lambda name, command, env, timeout=None: (limits.append(timeout), (0, 1.0))[1],
+    )
+    runner = runner_for(phase2, base)
+    runner.stage("report", ["evaluate.py", "--report"])
+    assert limits == [pytest.approx((phase2.STOP_HOURS - 9.3) * 3600)]
+    monkeypatch.setattr(phase2.Status, "hours", lambda self: phase2.STOP_HOURS + 0.01)
+    runner.stage("report", ["evaluate.py", "--report"])
+    assert limits[-1] == phase2.MIN_STAGE_SECONDS
+    fake_stages(phase2, base, monkeypatch, {"grpo-g8-s2": "STOPPED"})
+    job = next(j for j in phase2.PLAN if j.run == "grpo-g8-s2")
+    assert runner.train_once(job, job.config, job.run).startswith("stopped (session time limit)")
+
+
+def chain(
+    phase2: ModuleType,
+    base: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcomes: dict[int, dict[str, str]] | None = None,
+    stale: tuple[int, ...] = (),
+    sessions: int = 8,
+) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
+    """Run main() session after session, each one attaching the output of the one before.
+
+    Files carry sizes by name (2 GB of weights, 5.9 GB of optimizer state), free disk is what a
+    20.9 GB session disk has left, and a faked stage takes about as long as the real one. Returns
+    the status record of each session and every (session, records file) scored on the test split.
+    """
+    sizes = {"model.safetensors": 2.0, "optimizer.pt": 5.9}
+    seconds = {"grpo": 12200.0, "sft": 5000.0, "test": 960.0, "probe": 360.0, "maj8": 7900.0}
+    work, inputs = phase2.WORK, phase2.INPUT
+
+    def fake_gb(path: Path) -> float:
+        """Size of a folder from the names of the files in it."""
+        return sum(sizes.get(f.name, 0.0) for f in Path(path).rglob("*") if f.is_file())
+
+    code = inputs / "datasets" / "adesolanke" / "grpo-gsm8k-code" / "grpo-gsm8k"
+    names = ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json", "configs/sft.yaml")
+    for name in (*names, "kaggle/run_phase1.py", *phase2.PHASE2_CODE):
+        write(code / name, (REPO_ROOT / name).read_text())
+    phase1 = inputs / "notebooks" / "adesolanke"
+    phase1_output(phase1)
+    write(
+        phase1
+        / "grpo-gsm8k-phase1"
+        / "grpo-gsm8k"
+        / "runs"
+        / "untuned"
+        / "eval"
+        / "test_step0.jsonl",
+        "",
+    )
+    monkeypatch.setattr(phase2, "setup_logging", lambda: None)
+    monkeypatch.setattr(phase2, "load_phase1_helpers", lambda: base)
+    monkeypatch.setattr(base, "gpu_inventory", lambda: ["Tesla T4, 15360 MiB, 570.1, 7.5"])
+    monkeypatch.setattr(base, "install_pins", lambda env, status: status.record("pip", "ok", 240.0))
+    monkeypatch.setattr(base, "folder_gb", fake_gb)
+    monkeypatch.setattr(phase2, "free_gb", lambda path: 20.9 - fake_gb(work))
+    monkeypatch.setattr(
+        phase2.Status,
+        "hours",
+        lambda self: sum(job["minutes"] for job in self.session["jobs"]) / 60,
+    )
+    records: list[dict[str, Any]] = []
+    finals: list[tuple[int, str]] = []
+    for number in range(1, sessions + 1):
+        planned = (outcomes or {}).get(number, {})
+
+        def run_stage(
+            name: str,
+            command: list[str],
+            env: dict[str, str],
+            timeout: float | None = None,
+            planned: dict[str, str] = planned,
+            number: int = number,
+        ) -> tuple[int, float]:
+            """Act out one stage and check that it has the weights and the disk it needs."""
+            args = command[1:]
+            runs = phase2.REPO / "runs"
+            outcome = planned.get(name, "OK")
+            if name in ("pytest", "report"):
+                return (0 if outcome == "OK" else 1), 60.0
+            if args[0] == "evaluate.py":
+                step, run_id = 0, "untuned"
+                if "--checkpoint" in args:
+                    best = Path(args[args.index("--checkpoint") + 1])
+                    assert (best / "model.safetensors").is_file(), f"{best} is out of reach"
+                    step, run_id = (
+                        json.loads((best / "score.json").read_text())["step"],
+                        best.parent.name,
+                    )
+                what = "maj8" if "--maj8" in args else "test" if "--final" in args else "probe"
+                stem = f"{'test' if '--final' in args else 'probe'}_step{step}"
+                stem += "_maj8" if what == "maj8" else ""
+                if "--final" in args:
+                    finals.append((number, f"{run_id}/{stem}"))
+                    if (runs / run_id / "eval" / f"{stem}.jsonl").exists():
+                        return 1, 5.0
+                if outcome != "OK":
+                    return 1, 60.0
+                write(runs / run_id / "eval" / f"{stem}.jsonl", "")
+                body = {
+                    "acc_flex": 0.5,
+                    "subsets": {"primary_1219": {"acc_flex": 0.6, "acc_maj": 0.65}},
+                }
+                write(runs / run_id / "eval" / f"{stem}.json", body)
+                return 0, seconds[what]
+            run_dir = runs / name
+            method = "sft" if args[0] == "train_sft.py" else "grpo"
+            if "timing" in name:
+                write(run_dir / "finished.json", {"step": 20})
+                rows = [{"step": i, "step_time": 2.0} for i in range(1, 21)]
+                write(run_dir / "metrics.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+                return 0, 180.0
+            assert not (run_dir / "finished.json").is_file(), f"{name} was trained twice"
+            if outcome == "OOM":
+                write(run_dir / "timing.json", {"sessions": [{"status": "out_of_memory"}]})
+                write(run_dir / "checkpoints" / "checkpoint-50" / "optimizer.pt")
+                return phase2.EXIT_OOM, 1800.0
+            if outcome == "STOPPED":
+                write(run_dir / "config.yaml", f"method: {method}\n")
+                write(run_dir / "checkpoints" / "checkpoint-100" / "optimizer.pt")
+                write(run_dir / "best" / "model.safetensors")
+                write(run_dir / "best" / "score.json", {"step": 100})
+                return -2, 4000.0
+            peak = fake_gb(work) - fake_gb(run_dir) + 13.8
+            assert peak <= 20.9, f"{name} would fill the disk: {peak:.1f} GB at its peak"
+            shutil.rmtree(run_dir / "checkpoints", ignore_errors=True)
+            leave_finished_run(run_dir, step=150 if method == "grpo" else 1200)
+            return 0, seconds[method]
+
+        monkeypatch.setattr(base, "run_stage", run_stage)
+        monkeypatch.setattr(phase2, "EARLIER_SESSIONS", number - 1)
+        if number in stale:
+            (code / "train_sft.py").rename(code / "hidden.py")
+        phase2.main()
+        if number in stale:
+            (code / "hidden.py").rename(code / "train_sft.py")
+        status = json.loads((phase2.REPO / "results" / "phase2_status.json").read_text())
+        assert len(status["sessions"]) == number
+        assert fake_gb(work) <= phase2.OUTPUT_LIMIT_GB
+        records.append(status["sessions"][-1])
+        own = inputs / "notebooks" / "adesolanke" / "grpo-gsm8k-phase2"
+        shutil.rmtree(own, ignore_errors=True)
+        shutil.move(str(work), str(own))
+        if status["sessions"][-1]["outcome"] == "finished":
+            break
+    return records, finals
+
+
+def jobs_of(record: dict[str, Any]) -> dict[str, str]:
+    """Job name to outcome for one session's record."""
+    return {job["name"]: job["outcome"] for job in record["jobs"]}
+
+
+def test_sessions_hand_the_plan_over_until_it_is_finished(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four sessions finish the plan: nothing trained or test-scored twice, no weights lost."""
+    records, finals = chain(phase2, base, tmp_path, monkeypatch)
+    assert len(records) == 4 and records[-1]["outcome"] == "finished"
+    assert len(finals) == len(set(name for _, name in finals)) == 12  # 9 greedy scores, 3 votes
+    first = jobs_of(records[0])
+    assert first["train grpo-g8-s2"] == "ok" and first["train grpo-g8-s3"] == "ok"
+    assert first["train sft-s2"].startswith("not started")
+    trained = [name for record in records for name, out in jobs_of(record).items() if out == "ok"]
+    assert sum(name.startswith("train ") for name in trained) == 9  # eight runs and the timing run
+    assert max(sum(j["minutes"] for j in record["jobs"]) / 60 for record in records) < 10.6
+
+
+def test_a_session_that_stops_early_passes_earlier_results_on(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old code dataset in session 2 and failed tests in session 4 cost time and nothing else."""
+    records, finals = chain(
+        phase2, base, tmp_path, monkeypatch, stale=(2,), outcomes={4: {"pytest": "FAIL"}}
+    )
+    assert records[1]["outcome"].startswith("stopped: the attached code") and not records[1]["jobs"]
+    assert records[3]["outcome"] == "stopped: tests failed"
+    assert records[-1]["outcome"] == "finished" and len(records) == 6
+    assert len(finals) == len(set(name for _, name in finals)) == 12
+
+
+def test_a_missing_earlier_output_stops_the_session_before_any_work(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session 2 without session 1's output would start over, so it stops and keeps what it has."""
+    records, finals = chain(phase2, base, tmp_path, monkeypatch, sessions=1)
+    own = phase2.INPUT / "notebooks" / "adesolanke" / "grpo-gsm8k-phase2"
+    shutil.rmtree(own)
+    monkeypatch.setattr(phase2, "EARLIER_SESSIONS", 1)
+    commands = fake_stages(phase2, base, monkeypatch)
+    phase2.main()
+    status = json.loads((phase2.REPO / "results" / "phase2_status.json").read_text())
+    assert status["sessions"][-1]["outcome"] == (
+        "stopped: 0 earlier sessions are on record and 1 are expected, so an earlier output of "
+        "this kernel is not attached"
+    )
+    assert commands == [] and (phase2.REPO / "runs" / "grpo-g8-s1" / "timing.json").is_file()
+
+
+def test_failures_inside_the_chain_are_made_up_in_later_sessions(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed probe pass, an SFT run out of memory, and a run stopped at the time limit."""
+    outcomes = {
+        1: {"probe-grpo-g8-s2": "FAIL", "grpo-g8-s3": "STOPPED"},
+        2: {"sft-s1": "OOM"},
+    }
+    records, finals = chain(phase2, base, tmp_path, monkeypatch, outcomes=outcomes)
+    assert records[-1]["outcome"] == "finished"
+    assert jobs_of(records[0])["probe grpo-g8-s2"] == "failed"
+    assert jobs_of(records[0])["train grpo-g8-s3"].startswith("failed (exit code -2)")
+    later = {name for record in records[1:] for name, out in jobs_of(record).items() if out == "ok"}
+    assert {"probe grpo-g8-s2", "train grpo-g8-s3", "train sft-ga2-s1", "maj8 sft-s1"} <= later
+    assert "sft-ga2-s1/test_step1200_maj8" in [name for _, name in finals]
+    assert len(finals) == len(set(name for _, name in finals)) == 12
