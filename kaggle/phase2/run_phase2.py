@@ -13,9 +13,11 @@ and a training job only when the output folder has room for its weights. SESSION
 caps how much of the weekly GPU quota one session can take.
 
 A run that goes out of GPU memory restarts from step 0 with its -ga2 config. A finished run keeps
-best/ and loses its checkpoints. Earlier outputs are read in place: only logs, scores, the weights
-of unfinished runs, and the two seed-1 best/ folders (for maj@8 and the demo) are copied forward,
-which keeps each session's output under Kaggle's 20 GB limit.
+best/ and loses its checkpoints. Earlier outputs are read in place: only logs, scores, and the
+weights of unfinished runs are copied into the new session, and weights are scored from the
+attached input. The session disk holds about 21 GB and a training run needs about 16 GB of it at
+its peak, so a training job starts only when that much is free. In practice a session trains two
+runs. Seed-1 weights that still await their maj@8 vote are copied into the output at the end.
 
 The kernel always ends normally. grpo-gsm8k/results/phase2_status.json lists every session and
 job, and the end of the log prints the summary table.
@@ -54,13 +56,18 @@ MAX_SESSION_HOURS = 10.5
 # Hours of GPU session this run may use. A number below the maximum leaves weekly quota for other
 # work.
 SESSION_HOURS = 10.5
-# Kaggle keeps at most 20 GB of output. A training run needs room for one checkpoint (5.9 GB with
-# optimizer state) and its best/ weights (2 GB).
+# Kaggle keeps at most 20 GB of output, and the session disk had 20.9 GB free in Phase 1. A float32
+# checkpoint with optimizer state is 5.9 GB and best/ is 2 GB. While the Trainer rotates checkpoints
+# and the callback swaps best/, a run holds two of each, about 16 GB.
 OUTPUT_LIMIT_GB = 19.0
-TRAINING_OUTPUT_GB = 8.0
+BEST_GB = 2.0
+TRAINING_PEAK_GB = 16.0
+DISK_MARGIN_GB = 1.5
 WEIGHT_DIRS = ("checkpoints", "best", "best.tmp", "best.old")
-# Seed-1 weights are needed again for maj@8 and the demo, so they are copied into every output.
+# Seed-1 weights are needed again for maj@8. The Phase 1 output stays attached to every session, so
+# only weights from this kernel's own earlier output have to be carried into the next one.
 KEEP_BEST = ("grpo-g8-s1", "grpo-g8-ga2-s1", "sft-s1", "sft-ga2-s1")
+OWN_KERNEL = "grpo-gsm8k-phase2"
 GRPO_SEED1 = "grpo-g8-s1"
 SFT_TIMING_RUN = "sft-timing-s1"
 # Estimates in hours, used only to decide whether a job still fits into the session. GRPO and
@@ -242,6 +249,11 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
+def free_gb(path: Path) -> float:
+    """Free disk space at a path in GB (1e9 bytes)."""
+    return shutil.disk_usage(path).free / 1e9
+
+
 def has_weights(run_dir: Path) -> bool:
     """True when a run folder holds a complete best/ (weights and its score)."""
     best = run_dir / "best"
@@ -252,8 +264,8 @@ def restore_outputs() -> dict[str, Path]:
     """Bring earlier results into the working folder and say where each run's best/ can be read.
 
     Logs, configs, and scores of every run are copied, along with results/. Weights are copied only
-    for runs that have not finished (they resume from their checkpoint) and for the seed-1 runs in
-    KEEP_BEST. Every other best/ stays in the attached input and is scored from there.
+    for runs that have not finished, which resume from their checkpoint. Every finished run's best/
+    stays in the attached input and is scored from there, so the disk is free for training.
     """
     weights: dict[str, Path] = {}
     for folder in input_folders():
@@ -264,17 +276,13 @@ def restore_outputs() -> dict[str, Path]:
             if run_dir.name == "failed":
                 shutil.copytree(run_dir, target, dirs_exist_ok=True)
                 continue
-            if not (run_dir / "finished.json").is_file():
-                skip: tuple[str, ...] = ()  # resumes from its checkpoint
-            elif run_dir.name in KEEP_BEST:
-                skip = tuple(name for name in WEIGHT_DIRS if name != "best")
-            else:
-                skip = WEIGHT_DIRS
+            unfinished = not (run_dir / "finished.json").is_file()
+            skip = () if unfinished else WEIGHT_DIRS
             shutil.copytree(
                 run_dir, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*skip)
             )
             if has_weights(run_dir):
-                weights[run_dir.name] = run_dir / "best" if "best" in skip else target / "best"
+                weights[run_dir.name] = target / "best" if unfinished else run_dir / "best"
         if (folder / "results").is_dir():
             shutil.copytree(folder / "results", REPO / "results", dirs_exist_ok=True)
         LOGGER.info("restored earlier results from %s", folder)
@@ -388,11 +396,24 @@ class Runner:
                 f"{SESSION_HOURS} h session budget"
             )
         if job.kind == "train" and not self.finished_run(job):
-            size = self.base.folder_gb(WORK)
-            if size + TRAINING_OUTPUT_GB > OUTPUT_LIMIT_GB:
+            # A run that resumes already holds a checkpoint and best/, which count toward its peak.
+            present = sum(
+                self.base.folder_gb(folder)
+                for folder in (self.run_dir(job.run), self.run_dir(fallback_run(job)))
+                if folder.is_dir()
+            )
+            free = free_gb(WORK)
+            peak = max(0.0, TRAINING_PEAK_GB - present) + DISK_MARGIN_GB
+            if free < peak:
                 return (
-                    f"the output is {size:.1f} GB and a training run needs {TRAINING_OUTPUT_GB} GB "
-                    f"more, past the {OUTPUT_LIMIT_GB} GB limit"
+                    f"only {free:.1f} GB of disk is free and a training run needs {peak:.1f} GB "
+                    "at its peak"
+                )
+            size = self.base.folder_gb(WORK)
+            if size + BEST_GB > OUTPUT_LIMIT_GB:
+                return (
+                    f"the output is {size:.1f} GB and another best/ would pass the "
+                    f"{OUTPUT_LIMIT_GB} GB limit"
                 )
         return None
 
@@ -519,6 +540,27 @@ class Runner:
         )
         return read_json(files[-1]) if files else None
 
+    def carry_forward(self) -> None:
+        """Copy seed-1 weights that still await their maj@8 vote into this session's output.
+
+        A later session attaches only the newest output of this kernel, so weights trained in an
+        earlier session would otherwise be out of its reach. The Phase 1 output is always attached
+        and is left where it is.
+        """
+        for run_id in KEEP_BEST:
+            source = self.weights.get(run_id)
+            target = self.run_dir(run_id) / "best"
+            if source is None or source == target or self.scored(run_id, "maj8"):
+                continue
+            if OWN_KERNEL not in str(source):
+                continue
+            room = free_gb(WORK) >= BEST_GB + DISK_MARGIN_GB
+            if not room or self.base.folder_gb(WORK) + BEST_GB > OUTPUT_LIMIT_GB:
+                self.status.record(f"carry {run_id}", "failed (no room for best/)", 0.0)
+                continue
+            shutil.copytree(source, target)
+            self.status.record(f"carry {run_id}", "ok", 0.0, source=str(source))
+
     def run_plan(self) -> None:
         """Go through the plan once, doing every job that is ready and fits."""
         for job in PLAN:
@@ -599,6 +641,7 @@ def main() -> None:
         if code != 0:
             raise base.StageError("tests failed")
         runner.run_plan()
+        runner.carry_forward()
         code, seconds = runner.stage("report", ["evaluate.py", "--report"])
         status.record("report", "ok" if code == 0 else "failed", seconds)
         failed = [j["name"] for j in status.session["jobs"] if j["outcome"].startswith("failed")]
