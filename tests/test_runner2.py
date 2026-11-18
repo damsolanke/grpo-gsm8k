@@ -510,7 +510,11 @@ def test_main_runs_a_whole_session_from_the_attached_inputs(
         for name in ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json"):
             archive.add(REPO_ROOT / name, arcname=f"grpo-gsm8k/{name}")
         archive.add(REPO_ROOT / "kaggle/run_phase1.py", arcname="grpo-gsm8k/kaggle/run_phase1.py")
-        archive.add(REPO_ROOT / "configs/sft.yaml", arcname="grpo-gsm8k/configs/sft.yaml")
+        for name in ("configs/sft.yaml", *phase2.PHASE2_CODE):
+            archive.add(REPO_ROOT / name, arcname=f"grpo-gsm8k/{name}")
+        archival = tmp_path / "archival.txt"
+        archival.write_text("node: abc1234\n")
+        archive.add(archival, arcname="grpo-gsm8k/.git_archival.txt")
     (phase2.REPO).rmdir()  # main() creates it by unpacking the code
     monkeypatch.setattr(phase2, "SESSION_HOURS", 9.0)
     # Count the faked stage times as the hours used, so the budget adds up as it does on Kaggle.
@@ -530,6 +534,7 @@ def test_main_runs_a_whole_session_from_the_attached_inputs(
     status = json.loads((phase2.REPO / "results" / "phase2_status.json").read_text())
     session = status["sessions"][-1]
     assert session["gpus"] == ["Tesla T4, 15360 MiB, 570.1, 7.5"]
+    assert session["code_commit"] == "abc1234"
     seed1 = tmp_path / "input" / "grpo-gsm8k-phase1" / "grpo-gsm8k" / "runs" / "grpo-g8-s1"
     assert session["weights_from"] == {"grpo-g8-s1": str(seed1 / "best")}
     outcomes = {job["name"]: job["outcome"] for job in session["jobs"]}
@@ -560,3 +565,25 @@ def test_main_leaves_a_record_when_the_code_is_missing(
     phase2.main()
     status = json.loads((phase2.WORK / "phase2_status.json").read_text())
     assert status["sessions"][-1]["outcome"].startswith("crashed: RuntimeError('no copy of")
+
+
+def test_main_stops_at_once_on_an_older_code_dataset(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If Kaggle attaches the Phase 1 code, nothing runs and the record names what is missing."""
+    dataset = tmp_path / "input" / "grpo-gsm8k-code" / "grpo-gsm8k"
+    for name in ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json"):
+        write(dataset / name, (REPO_ROOT / name).read_text())
+    write(dataset / "kaggle" / "run_phase1.py", (REPO_ROOT / "kaggle/run_phase1.py").read_text())
+    write(dataset / ".git_archival.txt", "node: 050c543\n")
+    (phase2.REPO).rmdir()
+    monkeypatch.setattr(phase2, "setup_logging", lambda: None)
+    monkeypatch.setattr(phase2, "load_phase1_helpers", lambda: base)
+    commands = fake_stages(phase2, base, monkeypatch)
+    phase2.main()
+    status = json.loads((phase2.REPO / "results" / "phase2_status.json").read_text())
+    session = status["sessions"][-1]
+    assert commands == [] and session["jobs"] == []
+    assert session["code_commit"] == "050c543"
+    assert session["outcome"].startswith("stopped: the attached code (commit 050c543) is older")
+    assert "train_sft.py" in session["outcome"]

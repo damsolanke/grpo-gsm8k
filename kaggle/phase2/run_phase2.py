@@ -46,6 +46,8 @@ INPUT = Path("/kaggle/input")
 REPO = WORK / "grpo-gsm8k"
 TARBALL = "grpo-gsm8k-code.tar.gz"
 PHASE1_RUNNER = Path("kaggle") / "run_phase1.py"
+# Files only the Phase 2 code has. Their absence means Kaggle attached an older dataset version.
+PHASE2_CODE = ("train_sft.py", "data/probe.jsonl", "configs/sft-timing.yaml")
 SEARCH_DEPTH = 6
 BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 UNTUNED = "untuned"
@@ -242,6 +244,19 @@ def load_phase1_helpers() -> ModuleType:
     spec.loader.exec_module(module)
     LOGGER.info("stage helpers loaded from %s", source)
     return module
+
+
+def code_commit() -> str:
+    """Commit of the unpacked code, as `git archive` recorded it."""
+    archival = REPO / ".git_archival.txt"
+    if not archival.is_file():
+        return "unknown"
+    return archival.read_text(encoding="utf-8").partition("node:")[2].strip() or "unknown"
+
+
+def missing_phase2_code() -> list[str]:
+    """Phase 2 files that the unpacked code lacks; empty when the code is new enough."""
+    return [name for name in PHASE2_CODE if not (REPO / name).is_file()]
 
 
 def read_json(path: Path) -> Any:
@@ -626,6 +641,13 @@ def main() -> None:
     try:
         base = load_phase1_helpers()
         base.unpack(base.find_code())
+        status.session["code_commit"] = code_commit()
+        missing = missing_phase2_code()
+        if missing:
+            raise base.StageError(
+                f"the attached code (commit {code_commit()}) is older than this runner; it lacks "
+                f"{missing}"
+            )
         runner = Runner(base, base.child_env(), status)
         runner.weights = restore_outputs()
         status.load_earlier()
