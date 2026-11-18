@@ -118,7 +118,7 @@ def fake_stages(
         if outcome == "CRASH":
             return 1, 60.0
         leave_finished_run(run_dir)
-        return 0, 3600.0
+        return 0, 120.0 if "timing" in name else 12600.0
 
     monkeypatch.setattr(base, "run_stage", run_stage)
     return commands
@@ -378,19 +378,103 @@ def test_plan_covers_the_spec(phase2: ModuleType) -> None:
         "sft-s1",
     ]
     assert phase2.PLAN[0] == phase2.Job("score", "grpo-g8-s1")
-    assert phase2.SESSION_HOURS <= 10.5 and phase2.OUTPUT_LIMIT_GB < 20
+    assert phase2.SESSION_HOURS <= phase2.MAX_SESSION_HOURS and phase2.OUTPUT_LIMIT_GB < 20
 
 
 def test_estimates_leave_room_before_the_twelve_hour_stop(
     phase2: ModuleType, base: ModuleType
 ) -> None:
-    """No single job is planned past the budget, and the KL ablation is given extra time."""
+    """No single job is planned past half the ceiling, and the KL ablation is given extra time."""
     runner = phase2.Runner(base, {}, phase2.Status())
     estimates = {job.name: runner.estimate(job) for job in phase2.PLAN}
     assert estimates["train grpo-g8-s2"] == pytest.approx(4.05)
     assert estimates["train grpo-g8-kl-s1"] == pytest.approx(4.85)
-    assert estimates["train sft-s1"] == pytest.approx(2.05)
+    assert estimates["train sft-s1"] == pytest.approx(4.05)  # nothing measured yet: the cap
     assert estimates["score grpo-g8-s1"] == pytest.approx(0.45)
     assert estimates["maj8 untuned"] == pytest.approx(2.6)
-    assert max(estimates.values()) < phase2.SESSION_HOURS / 2
-    assert 12.0 - phase2.SESSION_HOURS >= 1.5
+    assert max(estimates.values()) < phase2.MAX_SESSION_HOURS / 2
+    assert 12.0 - phase2.MAX_SESSION_HOURS >= 1.5
+
+
+def test_sft_estimate_uses_the_timing_run_and_never_passes_the_cap(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path
+) -> None:
+    """Before the timing run the estimate is one GRPO run's time; after it, the measured time."""
+    phase1_output(tmp_path / "input")
+    runner = runner_for(phase2, base)
+    assert runner.sft_hours() == pytest.approx(GRPO_HOURS)
+    write(phase2.REPO / "configs" / "sft.yaml", "trainer:\n  max_steps: 1347\n  save_steps: 200\n")
+    rows = [{"step": i, "step_time": 9.0 if i <= 2 else 2.0} for i in range(1, 21)]
+    timing = phase2.REPO / "runs" / "sft-timing-s1" / "metrics.jsonl"
+    write(timing, "".join(json.dumps(row) + "\n" for row in rows))
+    measured = (1347 * 2.0 + 7 * (234.0 + 60.0)) * 1.15 / 3600
+    assert runner.sft_hours() == pytest.approx(measured)
+    job = next(j for j in phase2.PLAN if j.run == "sft-s1")
+    assert runner.estimate(job) == pytest.approx(measured + 0.45)
+    slow = [{"step": i, "step_time": 30.0} for i in range(1, 21)]
+    write(timing, "".join(json.dumps(row) + "\n" for row in slow))
+    assert runner.sft_hours() == pytest.approx(GRPO_HOURS)
+
+
+def test_main_runs_a_whole_session_from_the_attached_inputs(
+    phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """main() loads the helpers, unpacks the code, restores Phase 1, works the plan, and reports."""
+    phase1_output(tmp_path / "input")
+    dataset = tmp_path / "input" / "grpo-gsm8k-code"
+    dataset.mkdir(parents=True)
+    with tarfile.open(dataset / "grpo-gsm8k-code.tar.gz", "w:gz") as archive:
+        for name in ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json"):
+            archive.add(REPO_ROOT / name, arcname=f"grpo-gsm8k/{name}")
+        archive.add(REPO_ROOT / "kaggle/run_phase1.py", arcname="grpo-gsm8k/kaggle/run_phase1.py")
+        archive.add(REPO_ROOT / "configs/sft.yaml", arcname="grpo-gsm8k/configs/sft.yaml")
+    (phase2.REPO).rmdir()  # main() creates it by unpacking the code
+    monkeypatch.setattr(phase2, "SESSION_HOURS", 9.0)
+    # Count the faked stage times as the hours used, so the budget adds up as it does on Kaggle.
+    monkeypatch.setattr(
+        phase2.Status,
+        "hours",
+        lambda self: sum(job["minutes"] for job in self.session["jobs"]) / 60,
+    )
+    monkeypatch.setattr(phase2, "setup_logging", lambda: None)
+    monkeypatch.setattr(phase2, "load_phase1_helpers", lambda: base)
+    monkeypatch.setattr(base, "gpu_inventory", lambda: ["Tesla T4, 15360 MiB, 570.1, 7.5"])
+    monkeypatch.setattr(base, "install_pins", lambda env, status: status.record("pip", "ok", 1.0))
+    monkeypatch.setattr(base, "folder_gb", lambda path: 5.0)
+    commands = fake_stages(phase2, base, monkeypatch)
+    phase2.main()
+    assert commands[0] == ["-m", "pytest", "-q"] and commands[-1] == ["evaluate.py", "--report"]
+    status = json.loads((phase2.REPO / "results" / "phase2_status.json").read_text())
+    session = status["sessions"][-1]
+    assert session["gpus"] == ["Tesla T4, 15360 MiB, 570.1, 7.5"]
+    assert session["weights_from"] == {
+        "grpo-g8-s1": str(phase2.REPO / "runs" / "grpo-g8-s1" / "best")
+    }
+    outcomes = {job["name"]: job["outcome"] for job in session["jobs"]}
+    assert outcomes["pytest"] == "ok" and outcomes["report"] == "ok"
+    assert outcomes["test grpo-g8-s1"] == "ok" and outcomes["train grpo-g8-s2"] == "ok"
+    assert outcomes["train grpo-g8-s3"] == "ok" and outcomes["train sft-timing-s1"] == "ok"
+    # Scoring takes 10 faked minutes a pass and training 3.5 hours, so two GRPO runs and the
+    # timing run use about 8.2 of the 9 hours, and the SFT run at its 3.39-hour cap waits.
+    assert outcomes["train sft-s1"].startswith("not started (8.2 h used plus about 3.8 h needed")
+    assert outcomes["maj8 untuned"].startswith("not started")
+    assert session["outcome"].startswith("finished; left for a later session")
+    assert "train sft-s1" in session["outcome"] and "ended" in session
+    hours = json.loads((phase2.REPO / "results" / "t4_hours.json").read_text())
+    assert (
+        hours["sessions"][-1]["phase"] == 2
+        and "train grpo-g8-s2" in hours["sessions"][-1]["job_minutes"]
+    )
+    assert (phase2.REPO / "train_grpo.py").is_file()
+
+
+def test_main_leaves_a_record_when_the_code_is_missing(
+    phase2: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the code dataset the kernel still ends normally and says why."""
+    (phase2.REPO).rmdir()
+    monkeypatch.setattr(phase2, "setup_logging", lambda: None)
+    monkeypatch.delitem(sys.modules, "run_phase1", raising=False)
+    phase2.main()
+    status = json.loads((phase2.WORK / "phase2_status.json").read_text())
+    assert status["sessions"][-1]["outcome"].startswith("crashed: RuntimeError('no copy of")

@@ -26,6 +26,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -47,9 +48,11 @@ SEARCH_DEPTH = 6
 BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 UNTUNED = "untuned"
 EXIT_OOM = 2
-# Hours of GPU session this run may use. Kaggle stops a session at 12 hours, and a session it stops
-# may keep no output, so the last job has to end well before that. The margin covers a run that
-# takes longer than its estimate. A lower number here leaves weekly quota for other work.
+# Kaggle stops a session at 12 hours, and a session it stops may keep no output, so the last job has
+# to end well before that. The margin covers a run that takes longer than its estimate.
+MAX_SESSION_HOURS = 10.5
+# Hours of GPU session this run may use. A number below the maximum leaves weekly quota for other
+# work.
 SESSION_HOURS = 10.5
 # Kaggle keeps at most 20 GB of output. A training run needs room for one checkpoint (5.9 GB with
 # optimizer state) and its best/ weights (2 GB).
@@ -61,8 +64,13 @@ KEEP_BEST = ("grpo-g8-s1", "grpo-g8-ga2-s1", "sft-s1", "sft-ga2-s1")
 GRPO_SEED1 = "grpo-g8-s1"
 SFT_TIMING_RUN = "sft-timing-s1"
 # Estimates in hours, used only to decide whether a job still fits into the session. GRPO and
-# scoring times were measured in Phase 1 (3.39 h for 300 steps, 15.9 min for the test split).
-HOURS = {"grpo": 3.6, "sft": 1.6, "timing": 0.1, "test": 0.3, "probe": 0.15, "maj8": 2.6}
+# scoring times were measured in Phase 1 (3.39 h for 300 steps, 15.9 min for the test split). An
+# SFT run is estimated from its timing run, and until that exists from its time cap.
+HOURS = {"grpo": 3.6, "timing": 0.1, "test": 0.3, "probe": 0.15, "maj8": 2.6}
+SFT_ESTIMATE_MARGIN = 1.15
+CHECKPOINT_SECONDS = 60.0
+DEFAULT_VALIDATION_SECONDS = 300.0
+TIMING_WARMUP_STEPS = 2
 # The KL ablation also runs a frozen reference model on every step, which Phase 1 did not time.
 EXTRA_HOURS = {"grpo-g8-kl-s1": 0.8}
 # Summary files of the full passes: test_step150.json, probe_step150.json, test_step150_maj8.json
@@ -333,10 +341,39 @@ class Runner:
                 return f"{GRPO_SEED1}/timing.json is missing, so the SFT time cap is unknown"
         return None
 
+    def sft_hours(self) -> float:
+        """Hours one SFT run should take, never more than its cap of one GRPO run's time.
+
+        Once the timing run has finished, this is the config's steps at the measured step time plus
+        a validation and a checkpoint per save, with a margin. Before that it is the cap itself.
+        """
+        cap = float(
+            (read_json(self.run_dir(GRPO_SEED1) / "timing.json") or {}).get(
+                "train_hours", HOURS["grpo"]
+            )
+        )
+        times = [
+            row["step_time"]
+            for row in self.base.read_jsonl(self.run_dir(SFT_TIMING_RUN) / "metrics.jsonl")
+            if row.get("step_time") and int(row["step"]) > TIMING_WARMUP_STEPS
+        ]
+        config = REPO / "configs" / "sft.yaml"
+        if not times or not config.is_file():
+            return cap
+        text = config.read_text(encoding="utf-8")
+        steps = int(re.search(r"^\s*max_steps:\s*(\d+)", text, re.M).group(1))  # type: ignore[union-attr]
+        save_steps = int(re.search(r"^\s*save_steps:\s*(\d+)", text, re.M).group(1))  # type: ignore[union-attr]
+        untuned = read_json(self.run_dir(UNTUNED) / "eval" / "validation_step0.json") or {}
+        validation = float(untuned.get("seconds", DEFAULT_VALIDATION_SECONDS))
+        seconds = steps * sum(times) / len(times)
+        seconds += math.ceil(steps / save_steps) * (validation + CHECKPOINT_SECONDS)
+        return min(cap, seconds * SFT_ESTIMATE_MARGIN / 3600)
+
     def estimate(self, job: Job) -> float:
         """Hours a job should take, including the scoring that follows a training run."""
         if job.kind == "train":
-            training = HOURS[job.method] + EXTRA_HOURS.get(job.run, 0.0)
+            training = self.sft_hours() if job.method == "sft" else HOURS[job.method]
+            training += EXTRA_HOURS.get(job.run, 0.0)
             return training + HOURS["test"] + HOURS["probe"]
         if job.kind == "score":
             return HOURS["test"] + HOURS["probe"]
