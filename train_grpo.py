@@ -5,7 +5,8 @@
 The run id is the config file name plus the seed (grpo-g8-s1), and everything lands in
 runs/<run_id>/: the frozen config with versions and git commit, metrics.jsonl (one StepLog per
 step), train.log, TensorBoard events in tb/, checkpoints/, and best/ with score.json. Running the
-same command again resumes from the newest checkpoint and keeps the best score already recorded.
+same command again resumes from the newest checkpoint and keeps the best score already recorded. A
+run that already finished is left as it is.
 
 A config whose eval section has reward_gain is a sanity run. After training it compares the mean
 reward of two step windows and exits 0 on PASS or 4 on FAIL. Other exit codes are 1 for a config
@@ -381,6 +382,16 @@ def record_session(
     return timing
 
 
+def finished_step(run_dir: Path) -> int | None:
+    """Step at which a run finished, or None while it is unfinished.
+
+    The Trainer takes one more optimizer step when it resumes from a checkpoint that is already at
+    max_steps, so both training scripts leave a finished run as it is.
+    """
+    path = run_dir / "finished.json"
+    return int(read_json(path)["step"]) if path.is_file() else None
+
+
 def sanity_verdict(run_dir: Path, criterion: Mapping[str, Any]) -> bool:
     """Judge the sanity run (late-window minus early-window mean reward), write sanity.json."""
     early, late, gain = reward_gain(
@@ -472,6 +483,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         LOGGER.error("%s", exc)
         return EXIT_CONFIG
     LOGGER.info("versions %s, commit %s", record["versions"], record["git_commit"])
+    done = finished_step(run_dir)
+    if done is not None:
+        LOGGER.info("run %s already finished at step %d; nothing to train", run_id, done)
+        criterion = config["eval"].get("reward_gain")
+        if criterion is not None and not sanity_verdict(run_dir, criterion):
+            return EXIT_SANITY_FAIL
+        return 0
 
     trainer_settings = {**config["trainer"], **script_settings}
     if "tensorboard" in trainer_settings.get("report_to", []):

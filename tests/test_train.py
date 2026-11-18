@@ -1,4 +1,4 @@
-"""StepLogger: StepLog rows with GPU memory peaks, and the stops on NaN and collapsed lengths."""
+"""StepLogger rows, the stops on NaN and collapsed lengths, and the finished-run marker."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from transformers import TrainerControl, TrainerState
 
-from train_grpo import SHORT_COMPLETION_STEPS, StepLogger, TrainingHalted
+from train_grpo import SHORT_COMPLETION_STEPS, StepLogger, TrainingHalted, finished_step
 
 STEPLOG_FIELDS = {
     "step",
@@ -79,3 +79,10 @@ def test_collapsed_completions_stop_after_twenty_steps(tmp_path: Path) -> None:
         log_step(logger, step, trl_logs(**{"completions/mean_length": 5.0}))
     with pytest.raises(TrainingHalted, match="20 straight steps"):
         log_step(logger, 40, trl_logs(**{"completions/mean_length": 5.0}))
+
+
+def test_finished_step_reads_the_marker(tmp_path: Path) -> None:
+    """A run counts as finished once finished.json exists, and reports the step it ended at."""
+    assert finished_step(tmp_path) is None
+    (tmp_path / "finished.json").write_text(json.dumps({"step": 300, "time": "2026-11-17"}))
+    assert finished_step(tmp_path) == 300
