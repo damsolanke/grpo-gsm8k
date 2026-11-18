@@ -1,0 +1,29 @@
+# SFT baseline (spec section 6) through TRL's SFTTrainer: cross-entropy on the assistant completion
+# only, effective batch 16, max length 512, no packing, learning rate 1e-5. max_steps is 3 epochs of
+# the 7,173 training problems (449 steps each); train_sft.py lowers it when --fit-hours says a T4
+# cannot fit that many into one GRPO run's time. Run id sft-s<seed>. train_sft.py adds seed,
+# output_dir, save_total_limit=1, and eval_strategy="no", and loads the weights in float32 itself.
+# Options not listed stay at TRL 1.16.0 defaults (AdamW with no weight decay, linear decay, no
+# warmup, gradient clipping at 1.0, gradient_checkpointing true, truncation keeps the start).
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: main
+data:
+  split_file: data/splits.json
+  subset: null
+trainer:
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 1
+  max_length: 512
+  packing: false
+  completion_only_loss: true
+  learning_rate: 1.0e-5
+  max_steps: 1347
+  save_steps: 200
+  logging_steps: 10
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384

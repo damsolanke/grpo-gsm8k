@@ -1,0 +1,24 @@
+# sft.yaml with batch 8 and 2 accumulation steps, still an effective batch of 16, for a T4 that
+# runs out of memory at batch 16. Run id sft-ga2-s<seed>.
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: main
+data:
+  split_file: data/splits.json
+  subset: null
+trainer:
+  per_device_train_batch_size: 8
+  gradient_accumulation_steps: 2
+  max_length: 512
+  packing: false
+  completion_only_loss: true
+  learning_rate: 1.0e-5
+  max_steps: 1347
+  save_steps: 200
+  logging_steps: 10
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384

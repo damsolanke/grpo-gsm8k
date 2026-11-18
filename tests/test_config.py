@@ -26,10 +26,31 @@ from utils import (
 )
 
 CONFIGS = REPO_ROOT / "configs"
-ALL_CONFIGS = ("grpo-g8.yaml", "grpo-sanity.yaml", "grpo-g8-ga2.yaml", "grpo-sanity-ga2.yaml")
+ALL_CONFIGS = (
+    "grpo-g8.yaml",
+    "grpo-sanity.yaml",
+    "grpo-g8-ga2.yaml",
+    "grpo-sanity-ga2.yaml",
+    "grpo-g4.yaml",
+    "grpo-g4-ga2.yaml",
+    "grpo-g8-kl.yaml",
+    "grpo-g8-kl-ga2.yaml",
+    "grpo-g8-format.yaml",
+    "grpo-g8-format-ga2.yaml",
+)
 ACCUMULATED = [
     ("grpo-g8.yaml", "grpo-g8-ga2.yaml"),
     ("grpo-sanity.yaml", "grpo-sanity-ga2.yaml"),
+    ("grpo-g4.yaml", "grpo-g4-ga2.yaml"),
+    ("grpo-g8-kl.yaml", "grpo-g8-kl-ga2.yaml"),
+    ("grpo-g8-format.yaml", "grpo-g8-format-ga2.yaml"),
+]
+# Each ablation changes one setting of grpo-g8.yaml, listed as
+# (file, section, key, main value, ablation value).
+ABLATIONS = [
+    ("grpo-g4.yaml", "trainer", "num_generations", 8, 4),
+    ("grpo-g8-kl.yaml", "trainer", "beta", 0.0, 0.04),
+    ("grpo-g8-format.yaml", None, "reward", "main", "format"),
 ]
 
 
@@ -51,7 +72,7 @@ def g8() -> dict[str, Any]:
 
 @pytest.mark.parametrize("name", ALL_CONFIGS)
 def test_committed_configs_validate(name: str) -> None:
-    """Every Phase 1 config passes the schema with bf16 and fp16 explicitly off."""
+    """Every GRPO config passes the schema with bf16 and fp16 explicitly off."""
     config = load_config(
         CONFIGS / name,
         trainer_fields=GRPO_FIELDS,
@@ -110,14 +131,33 @@ def test_accumulation_configs_change_only_the_batch_split(base: str, accumulated
 
 @pytest.mark.parametrize("name", ALL_CONFIGS)
 def test_every_config_trains_on_32_completions_per_step(name: str, tmp_path: Path) -> None:
-    """TRL turns each config into one generation of 4 prompts x 8 completions per optimizer step."""
+    """TRL turns each config into one generation of 32 completions per optimizer step.
+
+    That is 4 prompts x 8 completions, or 8 prompts x 4 completions in the group-size ablation.
+    """
     trainer = load_yaml(CONFIGS / name)["trainer"]
     args = GRPOConfig(**trainer, output_dir=str(tmp_path), seed=1)
     per_step = args.per_device_train_batch_size * args.gradient_accumulation_steps * args.world_size
     assert per_step == 32
     assert args.generation_batch_size == 32
     assert args.steps_per_generation == args.gradient_accumulation_steps
-    assert args.generation_batch_size // args.num_generations == 4
+    prompts = 8 if name.startswith("grpo-g4") else 4
+    assert args.num_generations == 32 // prompts
+    assert args.generation_batch_size // args.num_generations == prompts
+
+
+@pytest.mark.parametrize(("name", "section", "key", "main_value", "ablation_value"), ABLATIONS)
+def test_each_ablation_changes_one_setting(
+    name: str, section: str | None, key: str, main_value: Any, ablation_value: Any
+) -> None:
+    """The three ablation configs equal grpo-g8.yaml except for the one setting they study."""
+    main = g8()
+    ablation = load_yaml(CONFIGS / name)
+    main_part = main[section] if section else main
+    ablation_part = ablation[section] if section else ablation
+    assert main_part.pop(key) == main_value
+    assert ablation_part.pop(key) == ablation_value
+    assert ablation == main
 
 
 def prompts_per_step(

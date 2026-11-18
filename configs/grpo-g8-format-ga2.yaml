@@ -1,0 +1,25 @@
+# grpo-g8-format.yaml with the loss computed on 16 completions at a time over 2 accumulation steps,
+# for a T4 that runs out of memory at batch 32. Run id grpo-g8-format-ga2-s<seed>.
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: format
+data:
+  split_file: data/splits.json
+  subset: null
+trainer:
+  num_generations: 8
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 2
+  max_completion_length: 384
+  mask_truncated_completions: true
+  learning_rate: 3.0e-6
+  max_steps: 300
+  save_steps: 50
+  logging_steps: 1
+  beta: 0.0
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384

@@ -1,0 +1,24 @@
+# Format-reward ablation (spec section 6): grpo-g8.yaml with reward 1.0 * correct + 0.1 * strict_ok.
+# Run id grpo-g8-format-s<seed>; one seed.
+model: Qwen/Qwen2.5-0.5B-Instruct
+reward: format
+data:
+  split_file: data/splits.json
+  subset: null
+trainer:
+  num_generations: 8
+  per_device_train_batch_size: 32
+  max_completion_length: 384
+  mask_truncated_completions: true
+  learning_rate: 3.0e-6
+  max_steps: 300
+  save_steps: 50
+  logging_steps: 1
+  beta: 0.0
+  bf16: false
+  fp16: false
+  report_to: tensorboard
+eval:
+  limit: null
+  batch_size: 32
+  max_new_tokens: 384
