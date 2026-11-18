@@ -2,7 +2,7 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. Still to come are the Kaggle runner for those runs, the reward-hacking monitor, the bootstrap intervals, and the Gradio page.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods is in as well. Still to come are the Kaggle runner for those runs, the reward-hacking monitor, and the Gradio page.
 
 ## Layout
 
@@ -59,6 +59,7 @@ python train_sft.py --config configs/sft.yaml --seed 1 --fit-hours 3.39  # the S
 python train_grpo.py --config configs/grpo-g4.yaml --seed 1              # one of the ablations
 python evaluate.py --probe --checkpoint runs/grpo-g8-s1/best             # the 500 probe problems
 python evaluate.py --final --maj8 --checkpoint runs/grpo-g8-s1/best      # majority vote of 8 samples
+python evaluate.py --report                                              # seed means and method gaps
 ```
 
 A run id is the config file name plus the seed, such as `grpo-g8-s1`. Any change to reward, prompt, or length needs a new config file. Rerunning a command with the same id resumes from the newest checkpoint, and a run whose saved config no longer matches the file refuses to start. A run that already finished is left as it is, because the Trainer takes one more step when it resumes from a checkpoint already at `max_steps`.
@@ -84,6 +85,10 @@ Its `metrics.jsonl` rows hold `loss`, `grad_norm`, `learning_rate`, `epoch`, and
 `data/probe.jsonl` holds 500 templated arithmetic word problems with computed answers, used only for evaluation. Eight templates cover shopping change, a bus trip, a collection, a bakery, eggs, savings, a school trip, and wages. Their solutions take two to four operations, with 189, 187, and 124 problems at each count. `python data.py --probe` writes the file once from seed 0, and `--probe --check` confirms it still matches a fresh build. A test recomputes every answer from the numbers in its question. `evaluate.py --probe` scores the set greedily and fills `probe_acc` in `results/summary.csv`.
 
 `--maj8` replaces greedy decoding with 8 samples per problem at temperature 1.0, with `top_p=1.0`, `top_k=0`, and `repetition_penalty=1.0`. The answer is the most common parsed one, and the earliest wins a tie. Samples that do not parse do not vote. `--batch-size` still counts completions, so a batch of 32 holds 4 prompts. Records keep all 8 completions with their parsed answers, and the summary reports maj@8 beside the mean single-sample accuracy and the share of samples that agree with the vote. With `--final` the vote runs once per checkpoint on the test split and fills the `maj8` column from the 1,219 unseen problems.
+
+## Comparing methods
+
+`python evaluate.py --report` loads no model. It reads each run's saved greedy test records and writes `results/report.json`. Every method's accuracy on the 1,219 unseen problems is given as a seed mean and standard deviation. Runs named `grpo-g8-s<seed>` or `sft-s<seed>` count toward their method, a `-ga2` fallback stands in for its original, and ablation runs are left out. Each gap between two methods carries a 95 percent paired bootstrap interval. It comes from 10,000 resamples of the problems, with correctness averaged over seeds first and each problem's two scores kept together.
 
 ## Outputs
 

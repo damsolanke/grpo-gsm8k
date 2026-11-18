@@ -14,7 +14,10 @@ from evaluate import (
     CheckpointInfo,
     count_generated,
     majority_answer,
+    method_report,
+    paired_bootstrap,
     parse_args,
+    primary_correctness,
     records_stem,
     resolve_checkpoint,
     score_record,
@@ -22,9 +25,10 @@ from evaluate import (
     summarize,
     summarize_votes,
     vote_record,
+    write_report,
     write_summary_cells,
 )
-from utils import write_json
+from utils import read_json, write_json, write_jsonl
 
 EOS = [151645, 151643]
 
@@ -210,3 +214,96 @@ def test_summary_cells_keep_what_the_row_already_has(tmp_path: Path) -> None:
     assert len(rows) == 1
     assert rows[0]["method"] == "untuned" and rows[0]["acc_flex_1219"] == "0.3593"
     assert rows[0]["probe_acc"] == "0.42" and rows[0]["maj8"] == "0.5"
+
+
+def test_paired_bootstrap_on_known_cases() -> None:
+    """Identical methods give a zero gap and interval; a uniform lead keeps its size."""
+    scores = [1.0, 0.0, 1.0, 1.0, 0.0] * 40
+    same = paired_bootstrap(scores, scores, resamples=500)
+    assert (same["gap"], same["low"], same["high"]) == (0.0, 0.0, 0.0)
+    ahead = paired_bootstrap([1.0] * 200, [0.0] * 200, resamples=500)
+    assert (ahead["gap"], ahead["low"], ahead["high"]) == (1.0, 1.0, 1.0)
+    assert ahead["n"] == 200 and ahead["resamples"] == 500 and ahead["level"] == 0.95
+
+
+def test_paired_bootstrap_interval_brackets_the_gap() -> None:
+    """A 20-point lead on 1,219 problems gives an interval near 0.2 that excludes zero."""
+    first = [1.0] * 700 + [0.0] * 519
+    second = [1.0] * 456 + [0.0] * 763  # every problem the second solves, the first solves too
+    result = paired_bootstrap(first, second)
+    assert result["gap"] == pytest.approx(244 / 1219)
+    assert 0.17 < result["low"] < result["gap"] < result["high"] < 0.23
+    assert result["resamples"] == 10_000
+    assert paired_bootstrap(first, second) == result  # fixed seed, same interval every time
+    assert paired_bootstrap(first, second, seed=1) != result
+
+
+def test_paired_bootstrap_keeps_the_pairing() -> None:
+    """Scores that differ problem by problem but tie overall still give an interval around zero."""
+    first = [1.0, 0.0] * 300
+    second = [0.0, 1.0] * 300
+    result = paired_bootstrap(first, second, resamples=2000)
+    assert result["gap"] == 0.0 and result["low"] < 0.0 < result["high"]
+    with pytest.raises(ValueError):
+        paired_bootstrap([1.0], [1.0, 0.0])
+    with pytest.raises(ValueError):
+        paired_bootstrap([], [])
+
+
+def write_test_scores(runs_dir: Path, run_id: str, step: int, solved: range | list[int]) -> None:
+    """A run's greedy test records, correct on the test problems whose index is in `solved`."""
+    chosen = set(solved)
+    records = [
+        score_record(
+            make_row(f"test-{i:05d}", "1"), "#### 1" if i in chosen else "#### 0", 5, False
+        )
+        for i in range(1319)
+    ]
+    write_jsonl(runs_dir / run_id / "eval" / f"test_step{step}.jsonl", records)
+
+
+def test_primary_correctness_reads_the_one_greedy_file(tmp_path: Path) -> None:
+    """The 1,219 unseen problems come from the run's single greedy test file, never a vote file."""
+    write_test_scores(tmp_path, "grpo-g8-s1", 150, range(100, 400))
+    run_dir = tmp_path / "grpo-g8-s1"
+    write_jsonl(run_dir / "eval" / "test_step150_maj8.jsonl", [{"id": "test-00100"}])
+    correct = primary_correctness(run_dir)
+    assert len(correct) == 1219 and sum(correct.values()) == 300
+    assert "test-00099" not in correct and correct["test-00100"] is True
+    write_test_scores(tmp_path, "grpo-g8-s1", 200, range(100, 400))
+    with pytest.raises(ValueError, match="expected one greedy test file, found 2"):
+        primary_correctness(run_dir)
+
+
+def test_method_report_seed_means_and_gaps(tmp_path: Path) -> None:
+    """Methods are grouped by run id, averaged over seeds, and compared pairwise."""
+    write_test_scores(tmp_path, "untuned", 0, range(100, 538))  # 438 of 1,219
+    write_test_scores(tmp_path, "grpo-g8-s1", 150, range(100, 800))  # 700
+    write_test_scores(tmp_path, "grpo-g8-ga2-s2", 250, range(100, 760))  # 660
+    write_test_scores(tmp_path, "sft-s1", 1347, range(100, 700))  # 600
+    write_test_scores(
+        tmp_path, "grpo-g4-s1", 100, range(100, 300)
+    )  # an ablation, not a method seed
+    (tmp_path / "sft-s2" / "eval").mkdir(parents=True)  # trained but not scored yet
+    report = method_report(tmp_path)
+    assert report["n_problems"] == 1219
+    assert report["methods"]["untuned"]["mean"] == pytest.approx(438 / 1219)
+    assert report["methods"]["untuned"]["std"] is None
+    grpo = report["methods"]["grpo"]
+    assert grpo["runs"] == ["grpo-g8-ga2-s2", "grpo-g8-s1"]
+    assert grpo["mean"] == pytest.approx(680 / 1219)
+    assert grpo["std"] == pytest.approx(((700 - 660) / 1219) / 2**0.5)
+    assert report["methods"]["sft"]["runs"] == ["sft-s1"]
+    assert set(report["gaps"]) == {"grpo-untuned", "sft-untuned", "grpo-sft"}
+    gap = report["gaps"]["grpo-sft"]
+    assert gap["gap"] == pytest.approx(80 / 1219) and gap["seeds"] == [2, 1]
+    assert gap["low"] > 0.0
+
+
+def test_write_report_before_any_test_score(tmp_path: Path) -> None:
+    """With nothing scored yet the report is empty, not an error."""
+    report = write_report(tmp_path / "runs", tmp_path / "report.json")
+    assert report == {"n_problems": 0, "methods": {}, "gaps": {}}
+    assert read_json(tmp_path / "report.json") == report
+    with pytest.raises(SystemExit):
+        parse_args(["--report", "--final"])

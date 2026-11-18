@@ -5,6 +5,7 @@
     python evaluate.py --final                           # test split, once per checkpoint
     python evaluate.py --probe                           # the 500 probe problems
     python evaluate.py --final --maj8                    # test split, majority vote of 8 samples
+    python evaluate.py --report                          # seed means and method gaps
 
 Decoding is greedy (do_sample=False, repetition_penalty=1.0, 384 new tokens) unless `--maj8` is
 given. maj@8 draws 8 samples per problem at temperature 1.0 with top_p=1.0, top_k=0, and
@@ -12,6 +13,11 @@ repetition_penalty=1.0, and takes the most common parsed answer, the earliest on
 go to runs/<run_id>/eval/<split>_step<N>.jsonl (with _maj8 before the suffix for a vote) and a
 summary .json beside them. `--final` is the only code path in the project that opens the test
 split, and it also fills that run's row of results/summary.csv. `--probe` fills probe_acc.
+
+`--report` loads no model. It reads each run's saved greedy test records, reports every method's
+accuracy on the 1,219 unseen problems as a seed mean and standard deviation, and puts a 95 percent
+paired bootstrap interval over problems (10,000 resamples of seed-averaged correctness) on each gap
+between methods. The result goes to results/report.json.
 """
 
 from __future__ import annotations
@@ -19,12 +25,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import re
+import statistics
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from transformers import (
     AutoModelForCausalLM,
@@ -34,9 +43,10 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from data import PILOT_TEST_COUNT, load_probe_rows, load_rows, parse_id
+from data import N_TEST, PILOT_TEST_COUNT, load_probe_rows, load_rows, parse_id
 from rewards import extract_answer, is_correct
 from utils import (
+    RESULTS_DIR,
     RUNS_DIR,
     SUMMARY_PATH,
     device_name,
@@ -45,6 +55,7 @@ from utils import (
     peak_memory_gb,
     pick_device,
     read_json,
+    read_jsonl,
     run_summary_fields,
     set_seed,
     setup_logging,
@@ -60,6 +71,17 @@ UNTUNED_RUN_ID = "untuned"
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_MAX_NEW_TOKENS = 384
 MAJ_SAMPLES = 8
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 0
+REPORT_PATH = RESULTS_DIR / "report.json"
+# Runs that count toward each method's seeds. An out-of-memory fallback run (-ga2) trains on the
+# same prompts and completions per step, so it stands in for its batch-32 original.
+METHOD_RUNS = {
+    "untuned": re.compile(r"untuned"),
+    "sft": re.compile(r"sft(-ga2)?-s\d+"),
+    "grpo": re.compile(r"grpo-g8(-ga2)?-s\d+"),
+}
+GAPS = (("grpo", "untuned"), ("sft", "untuned"), ("grpo", "sft"))
 
 
 @dataclass(frozen=True)
@@ -398,6 +420,139 @@ def records_stem(split: str, step: int, limit: int | None, maj8: bool) -> str:
     return f"{split}_step{step}" + (f"_n{limit}" if limit else "") + ("_maj8" if maj8 else "")
 
 
+def paired_bootstrap(
+    first: Sequence[float],
+    second: Sequence[float],
+    *,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+    level: float = 0.95,
+) -> dict[str, Any]:
+    """Mean per-problem gap `first - second` with a percentile bootstrap interval over problems.
+
+    Both inputs hold one value per problem, in the same problem order. Each resample draws the
+    problems with replacement and keeps the pairing, so a problem's two scores always move together.
+    NumPy's legacy RandomState stream keeps the interval the same on every machine.
+    """
+    a, b = np.asarray(first, dtype=float), np.asarray(second, dtype=float)
+    if a.ndim != 1 or a.shape != b.shape or a.size == 0:
+        raise ValueError("paired_bootstrap needs two equal-length, non-empty lists of scores")
+    diff = a - b  # [n_problems]
+    rng = np.random.RandomState(seed)
+    means = np.empty(resamples)
+    for start in range(0, resamples, 1000):
+        count = min(1000, resamples - start)
+        picks = rng.randint(0, diff.size, size=(count, diff.size))  # [count, n_problems]
+        means[start : start + count] = diff[picks].mean(axis=1)
+    tail = (1.0 - level) / 2
+    low, high = np.quantile(means, [tail, 1.0 - tail])
+    return {
+        "gap": float(diff.mean()),
+        "low": float(low),
+        "high": float(high),
+        "level": level,
+        "resamples": resamples,
+        "n": int(diff.size),
+    }
+
+
+def primary_correctness(run_dir: Path) -> dict[str, bool]:
+    """Greedy flexible correctness per problem on the 1,219 unseen test problems, for one run.
+
+    A run has exactly one greedy test file, since the test split is scored once per checkpoint.
+    """
+    files = [
+        path
+        for path in sorted((run_dir / "eval").glob("test_step*.jsonl"))
+        if not path.stem.endswith("_maj8")
+    ]
+    if len(files) != 1:
+        raise ValueError(f"{run_dir.name}: expected one greedy test file, found {len(files)}")
+    records = read_jsonl(files[0])
+    primary = {
+        record["id"]: bool(record["correct_flexible"])
+        for record in records
+        if parse_id(record["id"])[1] >= PILOT_TEST_COUNT
+    }
+    expected = N_TEST - PILOT_TEST_COUNT
+    if len(primary) != expected:
+        raise ValueError(f"{files[0]}: {len(primary)} primary problems, expected {expected}")
+    return primary
+
+
+def method_report(runs_dir: Path = RUNS_DIR) -> dict[str, Any]:
+    """Seed mean and spread per method, and a paired bootstrap interval for each method gap.
+
+    Only runs with a greedy test score count. A gap is computed when both of its methods have at
+    least one such run, on correctness averaged over each method's seeds.
+    """
+    methods: dict[str, dict[str, Any]] = {}
+    averaged: dict[str, np.ndarray] = {}
+    ids: list[str] | None = None
+    for method, pattern in METHOD_RUNS.items():
+        scored = [
+            path
+            for path in sorted(runs_dir.iterdir() if runs_dir.is_dir() else [])
+            if pattern.fullmatch(path.name) and any((path / "eval").glob("test_step*.jsonl"))
+        ]
+        if not scored:
+            continue
+        per_run = [primary_correctness(path) for path in scored]
+        if ids is None:
+            ids = sorted(per_run[0])
+        if any(sorted(run) != ids for run in per_run):
+            raise ValueError(f"{method}: runs were scored on different problems")
+        matrix = np.array(
+            [[run[i] for i in ids] for run in per_run], dtype=float
+        )  # [seeds, problems]
+        accuracies = [float(value) for value in matrix.mean(axis=1)]
+        averaged[method] = matrix.mean(axis=0)  # [problems]
+        methods[method] = {
+            "runs": [path.name for path in scored],
+            "acc_flex_1219": accuracies,
+            "mean": statistics.fmean(accuracies),
+            "std": statistics.stdev(accuracies) if len(accuracies) > 1 else None,
+        }
+    gaps = {
+        f"{first}-{second}": {
+            **paired_bootstrap(averaged[first], averaged[second]),
+            "seeds": [len(methods[first]["runs"]), len(methods[second]["runs"])],
+        }
+        for first, second in GAPS
+        if first in averaged and second in averaged
+    }
+    return {"n_problems": len(ids or []), "methods": methods, "gaps": gaps}
+
+
+def write_report(runs_dir: Path, path: Path) -> dict[str, Any]:
+    """Compute the method report, save it, and log one line per method and per gap."""
+    report = method_report(runs_dir)
+    write_json(path, report)
+    for method, entry in report["methods"].items():
+        spread = "n/a" if entry["std"] is None else f"{entry['std']:.4f}"
+        LOGGER.info(
+            "%s: mean %.4f, seed std %s over %d run(s) %s",
+            method,
+            entry["mean"],
+            spread,
+            len(entry["runs"]),
+            entry["runs"],
+        )
+    for name, gap in report["gaps"].items():
+        LOGGER.info(
+            "gap %s: %+.4f, 95%% interval %+.4f to %+.4f (%d resamples over %d problems)",
+            name,
+            gap["gap"],
+            gap["low"],
+            gap["high"],
+            gap["resamples"],
+            gap["n"],
+        )
+    if not report["methods"]:
+        LOGGER.warning("no run under %s has a greedy test score yet", runs_dir)
+    return report
+
+
 def resolve_checkpoint(checkpoint: str, run_id: str | None) -> CheckpointInfo:
     """Work out which run and step a checkpoint's scores belong to.
 
@@ -426,6 +581,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--maj8", action="store_true", help="majority vote of 8 samples instead of greedy decoding"
     )
+    parser.add_argument(
+        "--report", action="store_true", help="no scoring: seed means and method gaps from runs/"
+    )
     parser.add_argument("--limit", type=int, help="not with --final: score the first N problems")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
@@ -438,6 +596,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.final and args.probe:
         parser.error("--final and --probe score different sets; pass one of them")
+    if args.report and (args.final or args.probe or args.maj8 or args.limit is not None):
+        parser.error("--report reads saved scores and takes no scoring options")
     if args.final and args.limit is not None:
         parser.error("--limit cannot be combined with --final; the test split is scored in full")
     if args.limit is not None and args.limit < 1:
@@ -448,6 +608,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """Score one checkpoint on validation (or test with --final) and write records and summary."""
     args = parse_args(argv)
+    if args.report:
+        setup_logging()
+        write_report(args.runs_dir, args.summary.with_name(REPORT_PATH.name))
+        return 0
     info = resolve_checkpoint(args.checkpoint, args.run_id)
     run_dir = args.runs_dir / info.run_id
     setup_logging(run_dir / "eval.log")
