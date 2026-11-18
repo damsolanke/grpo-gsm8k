@@ -2,7 +2,7 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods is in as well. Still to come are the Kaggle runner for those runs, the reward-hacking monitor, and the Gradio page.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods and the reward-hacking watches are in as well. Still to come are the Kaggle runner for those runs and the Gradio page.
 
 ## Layout
 
@@ -11,7 +11,7 @@ Phase 1 covers the fixed data splits and chat prompts, the answer parser and rew
 | `data.py` | GSM8K loading, the seed-0 splits, the probe set, chat prompts, and the test-split guard |
 | `rewards.py` | `extract_answer(text, mode)` and the reward functions TRL calls |
 | `evaluate.py` | greedy scoring on validation, on the probe set, or once on test with `--final`, plus maj@8 voting |
-| `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, and the `best/` callback |
+| `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, the `best/` callback, and the reward-hacking watches |
 | `train_sft.py` | the SFT baseline through `SFTTrainer`, its loss log, and the step cap |
 | `utils.py` | seeding, config schema checks, logging, versions, and result files |
 | `configs/` | `grpo-sanity.yaml`, `grpo-g8.yaml`, the three ablations, and `sft.yaml` with its timing run, plus `-ga2` copies that split each batch in two |
@@ -86,6 +86,12 @@ Its `metrics.jsonl` rows hold `loss`, `grad_norm`, `learning_rate`, `epoch`, and
 
 `--maj8` replaces greedy decoding with 8 samples per problem at temperature 1.0, with `top_p=1.0`, `top_k=0`, and `repetition_penalty=1.0`. The answer is the most common parsed one, and the earliest wins a tie. Samples that do not parse do not vote. `--batch-size` still counts completions, so a batch of 32 holds 4 prompts. Records keep all 8 completions with their parsed answers, and the summary reports maj@8 beside the mean single-sample accuracy and the share of samples that agree with the vote. With `--final` the vote runs once per checkpoint on the test split and fills the `maj8` column from the 1,219 unseen problems.
 
+## Reward-hacking watches
+
+A GRPO run saves real completions when it shows either of two warning signs, since an earlier pilot collapsed to 5-token answers. The first sign is a step whose sampled completions average under 20 tokens. That step's completions go to `monitor/short_step<N>.jsonl` with each reward function's value and the advantage beside them. They are read from the buffer `GRPOTrainer` keeps of its latest generation batch. While the lengths stay short, the first such step and every tenth after it are saved, and the run stops after 20 in a row.
+
+The second sign is checked at every save. It compares the mean training reward over the steps since the last validation with the same number of steps before it. When the reward rose and flexible validation accuracy fell, up to 20 problems that were answered right before and wrong now go to `monitor/diverging_step<N>.jsonl` with both completions. `monitor/events.jsonl` lists every event with its numbers. On the Phase 1 run neither sign appeared.
+
 ## Comparing methods
 
 `python evaluate.py --report` loads no model. It reads each run's saved greedy test records and writes `results/report.json`. Every method's accuracy on the 1,219 unseen problems is given as a seed mean and standard deviation. Runs named `grpo-g8-s<seed>` or `sft-s<seed>` count toward their method, a `-ga2` fallback stands in for its original, and ablation runs are left out. Each gap between two methods carries a 95 percent paired bootstrap interval. It comes from 10,000 resamples of the problems, with correctness averaged over seeds first and each problem's two scores kept together.
@@ -101,6 +107,7 @@ Everything for one run sits in `runs/<run_id>/`.
 - `best/` holds the weights, model config, tokenizer, and `score.json` for the best validation step.
 - `eval/<split>_step<N>.jsonl` has one record per problem, with a summary `.json` beside it.
 - `timing.json` adds up training time across sessions, and the sanity run also writes `sanity.json`.
+- `monitor/` appears only when a reward-hacking watch fires, with `events.jsonl` and one file of completions per event.
 
 After every save the callback scores the 300 validation problems in `eval()` mode under `torch.no_grad()`, then hands the model back in `train()` mode. A new `best/` replaces the old one only when flexible accuracy beats the best so far, so on a tie the earlier step stays. `results/summary.csv` gets one row per method run. Training fills `best_step` and `t4_hours`, and `evaluate.py --final` fills the test columns.
 

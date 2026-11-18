@@ -8,6 +8,11 @@ step), train.log, TensorBoard events in tb/, checkpoints/, and best/ with score.
 same command again resumes from the newest checkpoint and keeps the best score already recorded. A
 run that already finished is left as it is.
 
+Two watches look for reward hacking and save real completions to monitor/ when they see it. One
+fires when the mean completion length of a step falls under 20 tokens. The other fires when training
+reward rose since the last validation while validation accuracy fell. monitor/events.jsonl lists
+every event.
+
 A config whose eval section has reward_gain is a sanity run. After training it compares the mean
 reward of two step windows and exits 0 on PASS or 4 on FAIL. Other exit codes are 1 for a config
 error, 2 for out of memory, and 3 when the run stops on a NaN or on collapsed completions.
@@ -21,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 from collections.abc import Mapping, Sequence
@@ -45,7 +51,7 @@ from trl import GRPOConfig, GRPOTrainer
 
 from data import load_rows
 from evaluate import evaluate_rows, summarize
-from rewards import reward_setup
+from rewards import completion_text, reward_setup
 from utils import (
     REPO_ROOT,
     RUNS_DIR,
@@ -103,6 +109,12 @@ SCRIPT_OWNED_KEYS = (
 GRPO_FIELDS = {field.name: field.type for field in dataclasses.fields(GRPOConfig) if field.init}
 SHORT_COMPLETION_TOKENS = 20
 SHORT_COMPLETION_STEPS = 20
+# While completions stay short, their samples are saved at the first short step and then every
+# tenth one, so a collapse is documented without a file per step.
+SHORT_SAVE_EVERY = 10
+# Validation answers saved per event when training reward rises and validation accuracy falls.
+DIVERGING_EXAMPLES = 20
+_VALIDATION_SUMMARY = re.compile(r"validation_step(\d+)\.json")
 EXIT_CONFIG, EXIT_OOM, EXIT_HALTED, EXIT_SANITY_FAIL = 1, 2, 3, 4
 
 
@@ -317,6 +329,211 @@ class BestCheckpoint(TrainerCallback):
         self.best = score
 
 
+def record_event(monitor_dir: Path, event: Mapping[str, Any]) -> None:
+    """Add one event to monitor/events.jsonl, replacing an earlier one for the same step and signal.
+
+    A resumed session reruns the steps after its checkpoint, and those must not be listed twice.
+    """
+    path = monitor_dir / "events.jsonl"
+    kept = [
+        row
+        for row in (read_jsonl(path) if path.is_file() else [])
+        if (row["step"], row["signal"]) != (event["step"], event["signal"])
+    ]
+    write_jsonl(path, [*kept, dict(event)])
+
+
+class ShortCompletionWatch(TrainerCallback):
+    """Saves a step's sampled completions when their mean length falls under 20 tokens.
+
+    The completions are the ones the step trained on, read from the buffer GRPOTrainer keeps of its
+    latest generation batch, with each reward function's value beside them. This callback goes
+    before StepLogger in the callback list, so the step that halts a collapsed run is saved too.
+    """
+
+    def __init__(self, run_dir: Path) -> None:
+        """Write to runs/<run_id>/monitor/; the trainer is attached once it exists."""
+        self.monitor_dir = run_dir / "monitor"
+        self.trainer: Any = None
+        self.streak = 0
+
+    def attach(self, trainer: Any) -> None:
+        """Give the watch the trainer whose generation buffer it reads."""
+        self.trainer = trainer
+
+    def on_log(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        logs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Count consecutive short steps and save the first one and every tenth after it."""
+        if not logs or "reward" not in logs:
+            return
+        length = logs.get("completions/mean_length")
+        short = length is not None and length < SHORT_COMPLETION_TOKENS
+        self.streak = self.streak + 1 if short else 0
+        if short and (self.streak == 1 or self.streak % SHORT_SAVE_EVERY == 0):
+            self._save(state.global_step, logs)
+
+    def _save(self, step: int, logs: Mapping[str, Any]) -> None:
+        """Write the buffered completions of this step and list the event."""
+        buffer = getattr(self.trainer, "_logs", None)
+        if not buffer or not buffer.get("completion"):
+            LOGGER.warning("step %d: completions are short but the trainer holds no samples", step)
+            return
+        prompts, completions = list(buffer["prompt"]), list(buffer["completion"])
+        rewards = {name: list(values) for name, values in buffer.get("rewards", {}).items()}
+        advantages = list(buffer.get("advantages", []))
+        rows = [
+            {
+                "step": step,
+                "question": completion_text(prompts[i]) if i < len(prompts) else None,
+                "completion": completion_text(completions[i]),
+                "rewards": {name: values[i] for name, values in rewards.items() if i < len(values)},
+                "advantage": advantages[i] if i < len(advantages) else None,
+            }
+            for i in range(len(completions))
+        ]
+        path = self.monitor_dir / f"short_step{step}.jsonl"
+        write_jsonl(path, rows)
+        record_event(
+            self.monitor_dir,
+            {
+                "step": step,
+                "signal": "short",
+                "mean_length": logs.get("completions/mean_length"),
+                "reward_mean": logs.get("reward"),
+                "streak": self.streak,
+                "samples": len(rows),
+                "file": path.name,
+            },
+        )
+        LOGGER.warning(
+            "reward-hacking watch: mean completion length %.1f tokens at step %d (short for %d "
+            "step(s)); saved %d completions to %s",
+            logs.get("completions/mean_length"),
+            step,
+            self.streak,
+            len(rows),
+            path,
+        )
+
+
+class DivergenceWatch(TrainerCallback):
+    """Saves validation answers when training reward rose while validation accuracy fell.
+
+    It runs after BestCheckpoint at every save and compares two validations in a row. The reward
+    windows are the steps between them and the same number of steps before. When the later window
+    has the higher mean reward and the later validation the lower flexible accuracy, the problems
+    answered right before and wrong now are saved with both completions.
+    """
+
+    def __init__(self, run_dir: Path) -> None:
+        """Read the run's own step log and validation files; write to monitor/."""
+        self.run_dir = run_dir
+        self.monitor_dir = run_dir / "monitor"
+
+    def on_save(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: Any,
+    ) -> None:
+        """Compare this validation with the one before it."""
+        self.check(state.global_step)
+
+    def check(self, step: int) -> dict[str, Any] | None:
+        """The event for `step` when both signals point apart, else None."""
+        eval_dir = self.run_dir / "eval"
+        steps = sorted(
+            int(match.group(1))
+            for path in eval_dir.glob("validation_step*.json")
+            if (match := _VALIDATION_SUMMARY.fullmatch(path.name))
+        )
+        earlier = [s for s in steps if s < step]
+        metrics_path = self.run_dir / "metrics.jsonl"
+        if step not in steps or not earlier or not metrics_path.is_file():
+            return None
+        before_step = earlier[-1]
+        now = read_json(eval_dir / f"validation_step{step}.json")
+        before = read_json(eval_dir / f"validation_step{before_step}.json")
+        reward = {int(row["step"]): row["reward_mean"] for row in read_jsonl(metrics_path)}
+        span = step - before_step
+        window_now = [
+            reward[s] for s in range(before_step + 1, step + 1) if reward.get(s) is not None
+        ]
+        window_before = [
+            reward[s]
+            for s in range(max(1, before_step - span + 1), before_step + 1)
+            if reward.get(s) is not None
+        ]
+        if not window_now or not window_before:
+            return None
+        reward_now = sum(window_now) / len(window_now)
+        reward_before = sum(window_before) / len(window_before)
+        if not (reward_now > reward_before and now["acc_flex"] < before["acc_flex"]):
+            return None
+        old = {r["id"]: r for r in read_jsonl(eval_dir / f"validation_step{before_step}.jsonl")}
+        new = read_jsonl(eval_dir / f"validation_step{step}.jsonl")
+        lost = [r for r in new if not r["correct_flexible"] and old[r["id"]]["correct_flexible"]]
+        gained = sum(r["correct_flexible"] and not old[r["id"]]["correct_flexible"] for r in new)
+        rows = [
+            {
+                "id": record["id"],
+                "gold": record["gold"],
+                "before": {
+                    "step": before_step,
+                    "pred_flexible": old[record["id"]]["pred_flexible"],
+                    "completion": old[record["id"]]["completion"],
+                },
+                "now": {
+                    "step": step,
+                    "pred_flexible": record["pred_flexible"],
+                    "n_tokens": record["n_tokens"],
+                    "truncated": record["truncated"],
+                    "completion": record["completion"],
+                },
+            }
+            for record in lost[:DIVERGING_EXAMPLES]
+        ]
+        path = self.monitor_dir / f"diverging_step{step}.jsonl"
+        write_jsonl(path, rows)
+        event = {
+            "step": step,
+            "signal": "diverging",
+            "compared_with_step": before_step,
+            "reward_before": round(reward_before, 4),
+            "reward_now": round(reward_now, 4),
+            "acc_before": before["acc_flex"],
+            "acc_now": now["acc_flex"],
+            "lost": len(lost),
+            "gained": int(gained),
+            "samples": len(rows),
+            "file": path.name,
+        }
+        record_event(self.monitor_dir, event)
+        LOGGER.warning(
+            "reward-hacking watch: training reward rose from %.3f to %.3f between steps %d and %d "
+            "while validation accuracy fell from %.4f to %.4f (%d problems lost, %d gained); "
+            "saved %d of the lost answers to %s",
+            reward_before,
+            reward_now,
+            before_step,
+            step,
+            before["acc_flex"],
+            now["acc_flex"],
+            len(lost),
+            gained,
+            len(rows),
+            path,
+        )
+        return event
+
+
 def _finite(value: Any) -> bool:
     """False for None, NaN, and infinities; True for any other number."""
     return isinstance(value, int | float) and math.isfinite(value)
@@ -521,7 +738,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(config["model"])
     tokenizer.padding_side = "left"
-    callbacks: list[TrainerCallback] = [StepLogger(metrics_path)]
+    short_watch = ShortCompletionWatch(run_dir)
+    callbacks: list[TrainerCallback] = [short_watch, StepLogger(metrics_path)]
     if grpo_args.save_strategy != "no":
         eval_cfg = config["eval"]
         val_rows = load_rows("validation", splits_path=split_file, subset=eval_cfg.get("limit"))
@@ -542,6 +760,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pending_step=unvalidated,
             )
         )
+        # After BestCheckpoint, so the validation it compares has just been written.
+        callbacks.append(DivergenceWatch(run_dir))
         LOGGER.info("validating on %d held-out problems at every save", len(val_rows))
 
     trainer = GRPOTrainer(
@@ -552,6 +772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         processing_class=tokenizer,
         callbacks=callbacks,
     )
+    short_watch.attach(trainer)
     weights_dtype = next(trainer.model.parameters()).dtype
     if weights_dtype != torch.float32:
         raise RuntimeError(
