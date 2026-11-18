@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -70,7 +71,9 @@ def fake_stages(
     """Fake run_stage: each run id ends OK, PASS, FAIL, OOM, or CRASH; returns the commands."""
     commands: list[list[str]] = []
 
-    def run_stage(name: str, command: list[str], env: dict[str, str]) -> tuple[int, float]:
+    def run_stage(
+        name: str, command: list[str], env: dict[str, str], timeout: float | None = None
+    ) -> tuple[int, float]:
         """Write what train_grpo.py would leave behind for the scripted outcome."""
         commands.append(command)
         run_dir = runner.REPO / "runs" / name
@@ -268,3 +271,16 @@ def test_paths_and_constants_match_the_committed_configs(runner: ModuleType) -> 
     assert runner.ACCUMULATED.sanity_run == "grpo-sanity-ga2-s1"
     assert runner.ACCUMULATED.main_run == "grpo-g8-ga2-s1"
     assert runner.STANDARD.main_run == "grpo-g8-s1"
+
+
+def test_a_stage_past_its_time_limit_is_stopped(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command that would run for a minute is ended after its one-second limit."""
+    runner.REPO.mkdir(parents=True, exist_ok=True)
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    code, seconds = runner.run_stage("sleeper", sleeper, dict(os.environ), timeout=1.0)
+    assert code != 0 and seconds < 30
+    code, seconds = runner.run_stage("quick", [sys.executable, "-c", "print(1)"], dict(os.environ))
+    assert code == 0
+    assert "1" in (runner.LOG_DIR / "quick.log").read_text()

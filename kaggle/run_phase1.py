@@ -24,10 +24,12 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -249,8 +251,27 @@ def child_env() -> dict[str, str]:
     return env
 
 
-def run_stage(name: str, command: list[str], env: dict[str, str]) -> tuple[int, float]:
-    """Run one command in the repo, echo its output to the kernel log, and keep a stage log."""
+def stop_process(process: subprocess.Popen[str], name: str) -> None:
+    """End a stage that passed its time limit: interrupt it, then terminate, then kill."""
+    LOGGER.error("stage %s passed its time limit and is being stopped", name)
+    for stop, patience in ((signal.SIGINT, 120), (signal.SIGTERM, 30)):
+        process.send_signal(stop)
+        try:
+            process.wait(timeout=patience)
+        except subprocess.TimeoutExpired:
+            continue
+        return
+    process.kill()
+
+
+def run_stage(
+    name: str, command: list[str], env: dict[str, str], timeout: float | None = None
+) -> tuple[int, float]:
+    """Run one command in the repo, echo its output to the kernel log, and keep a stage log.
+
+    With a timeout, a command still running after that many seconds is stopped, and its exit code
+    is whatever the stop left (negative for a signal).
+    """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     LOGGER.info("stage %s starting: %s", name, " ".join(command))
     start = time.monotonic()
@@ -266,10 +287,18 @@ def run_stage(name: str, command: list[str], env: dict[str, str]) -> tuple[int, 
             bufsize=1,
         )
         assert process.stdout is not None
-        for line in process.stdout:
-            log_file.write(line)
-            print(line, end="", flush=True)
-        code = process.wait()
+        timer = threading.Timer(timeout, stop_process, [process, name]) if timeout else None
+        if timer is not None:
+            timer.daemon = True
+            timer.start()
+        try:
+            for line in process.stdout:
+                log_file.write(line)
+                print(line, end="", flush=True)
+            code = process.wait()
+        finally:
+            if timer is not None:
+                timer.cancel()
     seconds = time.monotonic() - start
     LOGGER.info("stage %s ended with exit code %d after %.1f min", name, code, seconds / 60)
     return code, seconds
