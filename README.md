@@ -2,20 +2,21 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification in the course folder, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`) and the configs for the three ablations are in. Still to come are the Kaggle runner for those runs, maj@8, the probe set, the reward-hacking monitor, and the Gradio page.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. Still to come are the Kaggle runner for those runs, the reward-hacking monitor, the bootstrap intervals, and the Gradio page.
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| `data.py` | GSM8K loading, the seed-0 splits, chat prompts, and the test-split guard |
+| `data.py` | GSM8K loading, the seed-0 splits, the probe set, chat prompts, and the test-split guard |
 | `rewards.py` | `extract_answer(text, mode)` and the reward functions TRL calls |
-| `evaluate.py` | greedy scoring on validation, or once on test with `--final` |
+| `evaluate.py` | greedy scoring on validation, on the probe set, or once on test with `--final`, plus maj@8 voting |
 | `train_grpo.py` | GRPO through `GRPOTrainer`, the step log, and the `best/` callback |
 | `train_sft.py` | the SFT baseline through `SFTTrainer`, its loss log, and the step cap |
 | `utils.py` | seeding, config schema checks, logging, versions, and result files |
 | `configs/` | `grpo-sanity.yaml`, `grpo-g8.yaml`, the three ablations, and `sft.yaml` with its timing run, plus `-ga2` copies that split each batch in two |
 | `data/splits.json` | the committed split, built once and never regenerated |
+| `data/probe.jsonl` | the 500 probe problems, also built once from seed 0 |
 | `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, scoring, and the SFT step cap |
 | `kaggle/` | the Phase 1 runner for a T4 kernel and its dataset tooling |
 
@@ -56,6 +57,8 @@ python evaluate.py --checkpoint runs/grpo-g8-s1/best  # a trained run on validat
 python train_sft.py --config configs/sft-timing.yaml --seed 1            # 20 timed SFT steps
 python train_sft.py --config configs/sft.yaml --seed 1 --fit-hours 3.39  # the SFT baseline
 python train_grpo.py --config configs/grpo-g4.yaml --seed 1              # one of the ablations
+python evaluate.py --probe --checkpoint runs/grpo-g8-s1/best             # the 500 probe problems
+python evaluate.py --final --maj8 --checkpoint runs/grpo-g8-s1/best      # majority vote of 8 samples
 ```
 
 A run id is the config file name plus the seed, such as `grpo-g8-s1`. Any change to reward, prompt, or length needs a new config file. Rerunning a command with the same id resumes from the newest checkpoint, and a run whose saved config no longer matches the file refuses to start. A run that already finished is left as it is, because the Trainer takes one more step when it resumes from a checkpoint already at `max_steps`.
@@ -75,6 +78,12 @@ Each ablation changes one setting of `grpo-g8.yaml` and runs with one seed. `grp
 The baseline may not use more T4 time than one GRPO run. `--fit-hours` gives that time, and `sft-timing.yaml` measures seconds per step over 20 steps, leaving out the first 2 as warm-up. When 3 epochs with their saves would not fit, `max_steps` drops to the largest count that does. The number is frozen in the run's `config.yaml` with the reason, so a resumed session keeps the same learning-rate schedule.
 
 Its `metrics.jsonl` rows hold `loss`, `grad_norm`, `learning_rate`, `epoch`, and `step_time`. A NaN loss or gradient norm stops the run with exit code 3. `train_sft.py` sets the seed, the output folder, `save_total_limit=1`, float32 weights, and `eval_strategy="no"` itself, and every option the config does not name stays at the TRL 1.16.0 default.
+
+## Probe set and maj@8
+
+`data/probe.jsonl` holds 500 templated arithmetic word problems with computed answers, used only for evaluation. Eight templates cover shopping change, a bus trip, a collection, a bakery, eggs, savings, a school trip, and wages. Their solutions take two to four operations, with 189, 187, and 124 problems at each count. `python data.py --probe` writes the file once from seed 0, and `--probe --check` confirms it still matches a fresh build. A test recomputes every answer from the numbers in its question. `evaluate.py --probe` scores the set greedily and fills `probe_acc` in `results/summary.csv`.
+
+`--maj8` replaces greedy decoding with 8 samples per problem at temperature 1.0, with `top_p=1.0`, `top_k=0`, and `repetition_penalty=1.0`. The answer is the most common parsed one, and the earliest wins a tie. Samples that do not parse do not vote. `--batch-size` still counts completions, so a batch of 32 holds 4 prompts. Records keep all 8 completions with their parsed answers, and the summary reports maj@8 beside the mean single-sample accuracy and the share of samples that agree with the vote. With `--final` the vote runs once per checkpoint on the test split and fills the `maj8` column from the 1,219 unseen problems.
 
 ## Outputs
 

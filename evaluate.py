@@ -1,13 +1,17 @@
-"""Greedy GSM8K scoring of the untuned model or a run's best/ checkpoint.
+"""GSM8K scoring of the untuned model or a run's best/ checkpoint.
 
     python evaluate.py                                   # untuned model, 300 validation problems
     python evaluate.py --checkpoint runs/grpo-g8-s1/best # a trained run, validation
     python evaluate.py --final                           # test split, once per checkpoint
+    python evaluate.py --probe                           # the 500 probe problems
+    python evaluate.py --final --maj8                    # test split, majority vote of 8 samples
 
-Decoding is greedy (do_sample=False, repetition_penalty=1.0, 384 new tokens). Records go to
-runs/<run_id>/eval/<split>_step<N>.jsonl with a summary .json beside them. `--final` is the only
-code path in the project that opens the test split, and it also fills that run's row of
-results/summary.csv.
+Decoding is greedy (do_sample=False, repetition_penalty=1.0, 384 new tokens) unless `--maj8` is
+given. maj@8 draws 8 samples per problem at temperature 1.0 with top_p=1.0, top_k=0, and
+repetition_penalty=1.0, and takes the most common parsed answer, the earliest one on a tie. Records
+go to runs/<run_id>/eval/<split>_step<N>.jsonl (with _maj8 before the suffix for a vote) and a
+summary .json beside them. `--final` is the only code path in the project that opens the test
+split, and it also fills that run's row of results/summary.csv. `--probe` fills probe_acc.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from data import PILOT_TEST_COUNT, load_rows, parse_id
+from data import PILOT_TEST_COUNT, load_probe_rows, load_rows, parse_id
 from rewards import extract_answer, is_correct
 from utils import (
     RUNS_DIR,
@@ -55,6 +59,7 @@ BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 UNTUNED_RUN_ID = "untuned"
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_MAX_NEW_TOKENS = 384
+MAJ_SAMPLES = 8
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,27 @@ def greedy_config(
     )
 
 
+def sampling_config(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    max_new_tokens: int,
+    samples: int = MAJ_SAMPLES,
+) -> GenerationConfig:
+    """maj@8 sampling settings from the spec: temperature 1.0 with no top-p or top-k cut."""
+    return GenerationConfig(
+        max_new_tokens=max_new_tokens,
+        do_sample=True,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=0,
+        repetition_penalty=1.0,
+        num_return_sequences=samples,
+        use_cache=True,
+        eos_token_id=eos_token_ids(model, tokenizer),
+        pad_token_id=tokenizer.pad_token_id,
+    )
+
+
 @contextlib.contextmanager
 def scoring_mode(
     model: PreTrainedModel, gradient_checkpointing_kwargs: Mapping[str, Any] | None = None
@@ -161,7 +187,11 @@ def generate_batch(
     prompts: Sequence[list[dict[str, str]]],
     config: GenerationConfig,
 ) -> list[tuple[str, int, bool]]:
-    """Greedy completions for a batch of chat prompts as (text, generated tokens, truncated)."""
+    """Completions for a batch of chat prompts as (text, generated tokens, truncated).
+
+    One entry per prompt under greedy decoding. A sampling config with num_return_sequences set
+    gives that many entries per prompt, kept together in prompt order.
+    """
     device = next(model.parameters()).device
     encoded = tokenizer.apply_chat_template(
         list(prompts),
@@ -234,6 +264,99 @@ def evaluate_rows(
     return records, time.perf_counter() - start
 
 
+def majority_answer(answers: Sequence[float | None]) -> float | None:
+    """Most common parsed answer among the samples, the earliest one on a tie.
+
+    Unparsed samples do not vote, and None comes back when no sample parsed. Answers are grouped
+    after rounding to six decimals, the tolerance `is_correct` uses.
+    """
+    counts: dict[float, int] = {}
+    first_seen: dict[float, int] = {}
+    for index, answer in enumerate(answers):
+        if answer is None:
+            continue
+        key = round(answer, 6)
+        counts[key] = counts.get(key, 0) + 1
+        first_seen.setdefault(key, index)
+    if not counts:
+        return None
+    return max(counts, key=lambda key: (counts[key], -first_seen[key]))
+
+
+def vote_record(row: Mapping[str, Any], samples: Sequence[tuple[str, int, bool]]) -> dict[str, Any]:
+    """One problem's maj@8 record: every sample's parsed answer and the answer they vote for."""
+    votes = [extract_answer(text, "flexible") for text, _, _ in samples]
+    pred = majority_answer(votes)
+    return {
+        "id": row["id"],
+        "gold": float(row["target"]),
+        "pred_maj": pred,
+        "correct_maj": is_correct(pred, row["target"]),
+        "votes": votes,
+        "n_parsed": sum(vote is not None for vote in votes),
+        "n_agree": sum(vote is not None and round(vote, 6) == pred for vote in votes),
+        "n_correct": sum(is_correct(vote, row["target"]) for vote in votes),
+        "n_tokens": [n_tokens for _, n_tokens, _ in samples],
+        "truncated": [truncated for _, _, truncated in samples],
+        "completions": [text for text, _, _ in samples],
+    }
+
+
+def evaluate_rows_maj(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    batch_size: int,
+    max_new_tokens: int,
+    samples: int = MAJ_SAMPLES,
+) -> tuple[list[dict[str, Any]], float]:
+    """Score rows by majority vote over `samples` sampled completions each.
+
+    `batch_size` counts completions, as in greedy scoring, so each batch holds batch_size // samples
+    prompts and takes about the same GPU memory.
+    """
+    config = sampling_config(model, tokenizer, max_new_tokens, samples)
+    prompts_per_batch = max(1, batch_size // samples)
+    records: list[dict[str, Any]] = []
+    start = time.perf_counter()
+    with scoring_mode(model):
+        for first in range(0, len(rows), prompts_per_batch):
+            batch = rows[first : first + prompts_per_batch]
+            outputs = generate_batch(model, tokenizer, [row["prompt"] for row in batch], config)
+            for index, row in enumerate(batch):
+                records.append(vote_record(row, outputs[index * samples : (index + 1) * samples]))
+            correct = sum(record["correct_maj"] for record in records)
+            LOGGER.info(
+                "voted on %d/%d in %.0f s, maj@%d accuracy so far %.3f",
+                len(records),
+                len(rows),
+                time.perf_counter() - start,
+                samples,
+                correct / len(records),
+            )
+    return records, time.perf_counter() - start
+
+
+def summarize_votes(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """maj@8 accuracy over records, with the single-sample figures it is compared against."""
+    n = len(records)
+    if n == 0:
+        raise ValueError("cannot summarize zero records")
+    samples = sum(len(record["votes"]) for record in records)
+    return {
+        "n": n,
+        "samples": samples // n,
+        "acc_maj": sum(bool(record["correct_maj"]) for record in records) / n,
+        "acc_sample_mean": sum(record["n_correct"] for record in records) / samples,
+        "agreement": sum(record["n_agree"] for record in records) / samples,
+        "unparsed_maj": sum(record["pred_maj"] is None for record in records),
+        "unparsed_samples": samples - sum(record["n_parsed"] for record in records),
+        "mean_len": sum(sum(record["n_tokens"]) for record in records) / samples,
+        "trunc_rate": sum(sum(record["truncated"]) for record in records) / samples,
+    }
+
+
 def summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Accuracy, format compliance, unparsed tallies, length, and truncation over records."""
     n = len(records)
@@ -256,15 +379,23 @@ def summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def subset_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+def subset_metrics(
+    records: Sequence[Mapping[str, Any]], *, votes: bool = False
+) -> dict[str, dict[str, Any]]:
     """Test metrics on the 1,219 unseen problems, on all 1,319, and on the pilots' first 100."""
+    summary = summarize_votes if votes else summarize
     primary = [r for r in records if parse_id(r["id"])[1] >= PILOT_TEST_COUNT]
     pilot = [r for r in records if parse_id(r["id"])[1] < PILOT_TEST_COUNT]
     return {
-        "primary_1219": summarize(primary),
-        "all_1319": summarize(records),
-        "pilot_first_100": summarize(pilot),
+        "primary_1219": summary(primary),
+        "all_1319": summary(records),
+        "pilot_first_100": summary(pilot),
     }
+
+
+def records_stem(split: str, step: int, limit: int | None, maj8: bool) -> str:
+    """File stem for one scoring pass, such as test_step150_maj8 or validation_step0_n16."""
+    return f"{split}_step{step}" + (f"_n{limit}" if limit else "") + ("_maj8" if maj8 else "")
 
 
 def resolve_checkpoint(checkpoint: str, run_id: str | None) -> CheckpointInfo:
@@ -291,7 +422,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Greedy GSM8K evaluation.")
     parser.add_argument("--checkpoint", default=BASE_MODEL, help="a best/ folder or a model id")
     parser.add_argument("--final", action="store_true", help="score the test split (once)")
-    parser.add_argument("--limit", type=int, help="validation only: score the first N problems")
+    parser.add_argument("--probe", action="store_true", help="score the 500 probe problems")
+    parser.add_argument(
+        "--maj8", action="store_true", help="majority vote of 8 samples instead of greedy decoding"
+    )
+    parser.add_argument("--limit", type=int, help="not with --final: score the first N problems")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
     parser.add_argument(
@@ -301,6 +436,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--runs-dir", type=Path, default=RUNS_DIR)
     parser.add_argument("--summary", type=Path, default=SUMMARY_PATH, help="summary.csv to update")
     args = parser.parse_args(argv)
+    if args.final and args.probe:
+        parser.error("--final and --probe score different sets; pass one of them")
     if args.final and args.limit is not None:
         parser.error("--limit cannot be combined with --final; the test split is scored in full")
     if args.limit is not None and args.limit < 1:
@@ -315,8 +452,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_dir = args.runs_dir / info.run_id
     setup_logging(run_dir / "eval.log")
     set_seed(args.seed)
-    split = "test" if args.final else "validation"
-    stem = f"{split}_step{info.step}" + (f"_n{args.limit}" if args.limit else "")
+    split = "test" if args.final else "probe" if args.probe else "validation"
+    stem = records_stem(split, info.step, args.limit, args.maj8)
     records_path = run_dir / "eval" / f"{stem}.jsonl"
     if args.final and records_path.exists():
         LOGGER.error("%s exists; the test split is scored once per checkpoint", records_path)
@@ -332,12 +469,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         device_name(device),
         library_versions(),
     )
-    rows = load_rows("test", allow_test=True) if args.final else load_rows("validation")
+    if args.final:
+        rows = load_rows("test", allow_test=True)
+    elif args.probe:
+        rows = load_probe_rows()
+    else:
+        rows = load_rows("validation")
     if args.limit is not None:
         rows = rows[: args.limit]
     model, tokenizer = load_model(args.checkpoint, device)
+    score = evaluate_rows_maj if args.maj8 else evaluate_rows
     try:
-        records, seconds = evaluate_rows(
+        records, seconds = score(
             model,
             tokenizer,
             rows,
@@ -367,26 +510,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         "seconds": round(seconds, 1),
         "seconds_per_problem": round(seconds / len(records), 3),
         **peak_memory_gb(),
-        **summarize(records),
+        **(summarize_votes(records) if args.maj8 else summarize(records)),
     }
     if args.final:
-        summary["subsets"] = subset_metrics(records)
+        summary["subsets"] = subset_metrics(records, votes=args.maj8)
     write_jsonl(records_path, records)
     write_json(records_path.with_suffix(".json"), summary)
-    LOGGER.info(
-        "%s: flexible %.4f, strict %.4f, format %.4f, unparsed %d, mean tokens %.1f, "
-        "truncated %.4f, %.3f s per problem",
-        stem,
-        summary["acc_flex"],
-        summary["acc_strict"],
-        summary["format_rate"],
-        summary["unparsed_flexible"],
-        summary["mean_len"],
-        summary["trunc_rate"],
-        summary["seconds_per_problem"],
-    )
-    if args.final:
+    if args.maj8:
+        LOGGER.info(
+            "%s: maj@%d %.4f, single-sample mean %.4f, agreement %.4f, unparsed votes %d, mean "
+            "tokens %.1f, truncated %.4f, %.3f s per problem",
+            stem,
+            summary["samples"],
+            summary["acc_maj"],
+            summary["acc_sample_mean"],
+            summary["agreement"],
+            summary["unparsed_maj"],
+            summary["mean_len"],
+            summary["trunc_rate"],
+            summary["seconds_per_problem"],
+        )
+    else:
+        LOGGER.info(
+            "%s: flexible %.4f, strict %.4f, format %.4f, unparsed %d, mean tokens %.1f, "
+            "truncated %.4f, %.3f s per problem",
+            stem,
+            summary["acc_flex"],
+            summary["acc_strict"],
+            summary["format_rate"],
+            summary["unparsed_flexible"],
+            summary["mean_len"],
+            summary["trunc_rate"],
+            summary["seconds_per_problem"],
+        )
+    if args.final and args.maj8:
+        write_summary_cells(
+            info, {"maj8": summary["subsets"]["primary_1219"]["acc_maj"]}, args.summary
+        )
+    elif args.final:
         write_summary_row(info, summary["subsets"], args.summary)
+    elif args.probe and args.limit is None and not args.maj8:
+        write_summary_cells(info, {"probe_acc": summary["acc_flex"]}, args.summary)
     return 0
 
 
@@ -404,12 +568,18 @@ def write_summary_row(
         "mean_len": primary["mean_len"],
         "trunc_rate": primary["trunc_rate"],
     }
+    write_summary_cells(info, row, path)
+
+
+def write_summary_cells(info: CheckpointInfo, cells: Mapping[str, Any], path: Path) -> None:
+    """Put `cells` into a run's summary.csv row, with the columns the run itself knows."""
+    row: dict[str, Any] = {"run_id": info.run_id, **cells}
     if info.source_run_dir is not None:
         row = {**run_summary_fields(info.source_run_dir), **row, "run_id": info.run_id}
     elif info.run_id == UNTUNED_RUN_ID:
         row.update(method="untuned", t4_hours=0.0)
     upsert_summary_row(row, path)
-    LOGGER.info("updated %s for %s", path, info.run_id)
+    LOGGER.info("updated %s for %s with %s", path, info.run_id, sorted(cells))
 
 
 if __name__ == "__main__":
