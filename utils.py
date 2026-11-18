@@ -11,6 +11,7 @@ import math
 import os
 import platform
 import random
+import re
 import subprocess
 import sys
 import types
@@ -56,6 +57,8 @@ TRACKED_PACKAGES = (
 )
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+SEED_SUFFIX = re.compile(r"-s(\d+)$")
 
 REWARD_NAMES = ("main", "format")
 TOP_LEVEL_KEYS = ("model", "reward", "data", "trainer", "eval")
@@ -194,6 +197,34 @@ def _git(*args: str) -> str:
 def run_id_for(config_path: str | Path, seed: int) -> str:
     """Run id convention from the spec: config file name plus seed, e.g. grpo-g8-s1."""
     return f"{Path(config_path).stem}-s{seed}"
+
+
+def counted_runs(runs_dir: Path, pattern: re.Pattern[str]) -> list[Path]:
+    """Run folders fitting `pattern`, in name order, with one folder for each seed.
+
+    A run that goes out of memory is started again from step 0 under its -ga2 config. When both
+    folders exist the rerun is that seed's run, unless the original finished and the rerun did not.
+    """
+    if not runs_dir.is_dir():
+        return []
+    names = {path.name for path in runs_dir.iterdir() if path.is_dir()}
+
+    def finished(name: str) -> bool:
+        """Whether a run wrote its finished.json."""
+        return (runs_dir / name / "finished.json").is_file()
+
+    counted = []
+    for name in sorted(names):
+        rerun = SEED_SUFFIX.sub(r"-ga2-s\1", name)
+        original = name.replace("-ga2-s", "-s")
+        if not pattern.fullmatch(name):
+            continue
+        if rerun != name and rerun in names and not (finished(name) and not finished(rerun)):
+            continue  # its rerun stands in for it
+        if original != name and original in names and finished(original) and not finished(name):
+            continue  # a stray rerun folder beside an original that finished
+        counted.append(runs_dir / name)
+    return counted
 
 
 def write_json(path: Path, obj: Any) -> None:

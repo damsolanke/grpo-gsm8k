@@ -103,7 +103,7 @@ The second sign is checked at every save. It compares the mean training reward o
 
 ## Figures
 
-`python figures.py` loads no model either. It reads the saved scores under `runs/` and writes PNG files to `results/figures/`, with `figures.json` beside them holding every number that was drawn. A figure whose runs are not scored yet is skipped with a log line and any older copy of it is removed, so the command works at any point of Phase 2 and the folder always matches the runs. A figure whose files cannot be read, such as a run with two greedy test files, is reported while the others are still drawn, and the command then exits with 1.
+`python figures.py` loads no model either. It reads the saved scores under `runs/` and writes PNG files to `results/figures/`, with `figures.json` beside them holding every number that was drawn. A figure whose runs are not scored yet is skipped with a log line, so the command works at any point of Phase 2. A figure whose files cannot be read, such as a run with two greedy test files, is reported while the others are still drawn, and the command then exits with 1. When at least one figure is drawn, the older copy of any figure that was not is removed, so the folder matches the runs. When none can be drawn, as in a fresh clone that has no `runs/` folder, nothing in `results/figures/` is touched.
 
 | File | What it shows |
 |---|---|

@@ -179,6 +179,9 @@ def test_share_axis_holds_the_values_on_five_point_steps() -> None:
         [0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
     )
     assert len(figures.share_axis([0.21, 0.74])[2]) <= 7
+    low, high, _ = figures.share_axis([0.433, 0.665], headroom=0.19)
+    assert (high - 0.665) / (high - low) >= 0.19  # a fifth of the axis is free above the top value
+    assert figures.share_axis([0.5, 0.99], headroom=0.19)[1] == 1.0  # but never past 100 percent
 
 
 def test_score_summary_tells_greedy_from_vote_and_takes_the_latest_step(tmp_path: Path) -> None:
@@ -242,6 +245,12 @@ def test_a_rerun_under_the_fallback_config_replaces_its_original(tmp_path: Path)
     counted = figures.counted_runs(tmp_path, figures.METHOD_RUNS["grpo"])
     assert [run.name for run in counted] == ["grpo-g8-ga2-s2", "grpo-g8-s1"]
     assert figures.counted_runs(tmp_path / "missing", figures.METHOD_RUNS["grpo"]) == []
+    write_json(tmp_path / "grpo-g8-s2" / "finished.json", {"step": 300})
+    counted = figures.counted_runs(tmp_path, figures.METHOD_RUNS["grpo"])
+    assert [run.name for run in counted] == ["grpo-g8-s1", "grpo-g8-s2"]  # a stray rerun folder
+    write_json(tmp_path / "grpo-g8-ga2-s2" / "finished.json", {"step": 300})
+    counted = figures.counted_runs(tmp_path, figures.METHOD_RUNS["grpo"])
+    assert [run.name for run in counted] == ["grpo-g8-ga2-s2", "grpo-g8-s1"]
 
 
 def test_run_label() -> None:
@@ -418,6 +427,48 @@ def test_a_peak_under_the_top_of_the_panel_is_labeled_from_below(edge_runs: Path
     assert "120,000" in [text.get_text() for text in drawn_texts(fig)]  # step numbers get commas
 
 
+def test_each_seed_gets_a_ring_at_its_own_best_step(tmp_path: Path) -> None:
+    """Three seeds with best steps 50, 150, and 100 get rings there, at their own scores."""
+    write_validation(tmp_path, "untuned", {0: 0.40})
+    write_validation(tmp_path, "grpo-g8-s1", {50: 0.62, 100: 0.50, 150: 0.55})
+    write_validation(tmp_path, "grpo-g8-s2", {50: 0.52, 100: 0.50, 150: 0.61})
+    write_validation(tmp_path, "grpo-g8-s3", {50: 0.52, 100: 0.64, 150: 0.55})
+    fig, data = figures.validation_curves(tmp_path)
+    best = one(fig, "best:grpo")
+    assert list(best.get_xdata()) == [50, 150, 100]
+    assert best.get_ydata() == pytest.approx([0.62, 0.61, 0.64])
+    assert best.get_markersize() > one(fig, "mean:grpo").get_markersize()
+    assert best.get_markerfacecolor() == "none"  # a ring on a mean still shows the mean's dot
+    assert data["methods"]["grpo"]["best_step"] == {
+        "grpo-g8-s1": 50,
+        "grpo-g8-s2": 150,
+        "grpo-g8-s3": 100,
+    }
+    assert list(one(fig, "untuned:grpo").get_ydata()) == [0.40, 0.40]
+    assert "Step 0 is the untuned model." in figure_words(fig)
+
+
+def test_a_wide_axis_still_leaves_room_above_the_peak(tmp_path: Path) -> None:
+    """From 43 to 66 percent the axis keeps enough room for the label to sit above its point."""
+    write_validation(tmp_path, "untuned", {0: 0.433})
+    for seed, top in ((1, 0.655), (2, 0.660), (3, 0.665)):
+        write_validation(tmp_path, f"grpo-g8-s{seed}", {150: 0.55, 300: top})
+    fig, _ = figures.validation_curves(tmp_path)
+    peak = one(fig, "peak:grpo")
+    assert peak.get_text() == "mean 66.0% at step 300"
+    assert peak.get_va() == "bottom"
+
+
+def test_without_an_untuned_score_the_figure_does_not_mention_one(tmp_path: Path) -> None:
+    """No untuned validation file means no step 0, no green line, and no sentence about them."""
+    write_validation(tmp_path, "grpo-g8-s1", {50: 0.5, 100: 0.6})
+    fig, data = figures.validation_curves(tmp_path)
+    assert data["untuned"] is None
+    assert list(one(fig, "mean:grpo").get_xdata()) == [50, 100]
+    assert not with_gid(fig, "untuned:")
+    assert "untuned" not in figure_words(fig) and not fig.legends
+
+
 def test_a_seed_that_stopped_early_does_not_bend_the_mean(full_runs: Path) -> None:
     """With seed 3 stopped after its first save, the mean ends there and still counts 3 seeds."""
     shutil.rmtree(full_runs / "grpo-g8-s3" / "eval")
@@ -452,6 +503,21 @@ def test_training_curves_draw_the_seed_mean_inside_a_one_deviation_band(full_run
     assert data["reward"]["runs"]["grpo-g8-s2"]["40"] == pytest.approx(0.7)
     assert data["runs"] == ["grpo-g8-s1", "grpo-g8-s2", "grpo-g8-s3"]
     assert [text.get_text() for text in fig.legends[0].get_texts()][0] == "mean of 3 seeds"
+
+
+def test_each_panel_heading_names_what_its_marks_show(full_runs: Path) -> None:
+    """A heading sits over the panel that holds that measure's marks, in both panel figures."""
+    fig, _ = figures.training_curves(full_runs)
+    assert one(fig, "mean:reward").axes.get_title(loc="left") == "Sampled answers that were right"
+    assert one(fig, "mean:tokens").axes.get_title(loc="left") == "Tokens per sampled answer"
+    fig, _ = figures.ablations(full_runs)
+    headings = {
+        "acc_flex": "Test accuracy",
+        "format_rate": "Ends with a #### line",
+        "mean_len": "Tokens per answer",
+    }
+    for key, heading in headings.items():
+        assert one(fig, f"value:Format bonus:{key}").axes.get_title(loc="left") == heading
 
 
 def test_a_step_without_a_number_does_not_spoil_the_steps_after_it(tmp_path: Path) -> None:
@@ -543,6 +609,10 @@ def test_vote_marks_sit_at_the_greedy_vote_and_sample_scores(full_runs: Path) ->
         assert one(fig, f"detail:{run_id}").get_text() == (
             f"from {100 * greedy:.1f}% to {100 * vote:.1f}%"
         )
+        sizes = [
+            one(fig, f"{mark}:{run_id}").get_markersize() for mark in ("greedy", "vote", "sample")
+        ]
+        assert sizes == sorted(sizes, reverse=True) and len(set(sizes)) == 3  # the three nest
 
 
 def test_every_figure_is_saved_with_the_numbers_it_drew(full_runs: Path, tmp_path: Path) -> None:
@@ -626,6 +696,31 @@ def test_a_summary_without_its_score_is_reported_not_raised(
     result = figures.draw_all(full_runs, tmp_path / "figures")
     assert result["failed"] == {"validation_curves": "KeyError: 'acc_flex'"}
     assert len(result["figures"]) == len(NAMES) - 1
+
+
+def test_a_null_where_a_score_belongs_is_reported_not_raised(
+    full_runs: Path, tmp_path: Path
+) -> None:
+    """A null accuracy in one validation summary fails that figure and leaves the other six."""
+    write_json(full_runs / "sft-s2" / "eval" / "validation_step200.json", {"acc_flex": None})
+    result = figures.draw_all(full_runs, tmp_path / "figures")
+    assert list(result["failed"]) == ["validation_curves"]
+    assert result["failed"]["validation_curves"].startswith("TypeError")
+    assert len(result["figures"]) == len(NAMES) - 1
+
+
+def test_a_call_that_can_draw_nothing_leaves_earlier_figures_alone(
+    full_runs: Path, tmp_path: Path
+) -> None:
+    """Pointed at a folder with no usable runs, the command deletes and rewrites nothing."""
+    out = tmp_path / "figures"
+    figures.draw_all(full_runs, out)
+    before = {path.name: path.read_bytes() for path in out.iterdir()}
+    assert len(before) == len(NAMES) + 1
+    write_test(tmp_path / "other", "untuned", 0, 400)
+    assert figures.main(["--runs-dir", str(tmp_path / "other"), "--out", str(out)]) == 1
+    assert figures.main(["--runs-dir", str(tmp_path / "no such folder"), "--out", str(out)]) == 1
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
 
 
 def test_a_skipped_figure_loses_its_earlier_file(full_runs: Path, tmp_path: Path) -> None:

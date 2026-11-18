@@ -5,10 +5,11 @@
 
 Each figure is drawn from files under runs/<run_id>/ (the eval summaries, the greedy test records,
 and metrics.jsonl) and saved as a PNG. A figure whose runs are not scored yet is skipped with a log
-line, and an older copy of it is removed, so the folder always matches the runs. A figure whose
-files cannot be read (two greedy test files in one run, a summary without its score) is reported,
-the other figures are still drawn, and the exit code is 1. figures.json, written beside the images,
-holds every number that was drawn.
+line. A figure whose files cannot be read (two greedy test files in one run, a summary without its
+score) is reported, the other figures are still drawn, and the exit code is 1. When at least one
+figure is drawn, the older PNG of any figure that was not is removed, so the folder matches the
+runs. When none can be drawn, nothing in the folder is touched. figures.json, written beside the
+images, holds every number that was drawn.
 
 A method keeps one color in every figure, blue for GRPO, orange for SFT, and green for the untuned
 model. The three were checked as a set for red-green and blue-yellow color blindness. Where a
@@ -40,7 +41,16 @@ from matplotlib.patheffects import withStroke
 from matplotlib.ticker import MaxNLocator
 
 from evaluate import METHOD_RUNS, UNTUNED_RUN_ID, method_report
-from utils import RESULTS_DIR, RUNS_DIR, read_json, read_jsonl, setup_logging, write_json
+from utils import (
+    RESULTS_DIR,
+    RUNS_DIR,
+    SEED_SUFFIX,
+    counted_runs,
+    read_json,
+    read_jsonl,
+    setup_logging,
+    write_json,
+)
 
 LOGGER = logging.getLogger("figures")
 
@@ -77,11 +87,10 @@ SCORE_FILES = {
     "maj8": re.compile(r"test_step(\d+)_maj8\.json"),
 }
 VALIDATION_FILE = re.compile(r"validation_step(\d+)\.json")
-SEED_SUFFIX = re.compile(r"-s(\d+)$")
 ROLLING_STEPS = 20
 TOKEN_LIMIT = 384
 # What a figure's builder may raise when a run's files are not as the scripts leave them.
-UNREADABLE = (ValueError, KeyError)
+UNREADABLE = (ValueError, KeyError, TypeError)
 
 WIDTH = 7.2  # figure width in inches
 MARGIN = 0.3  # blank edge in inches
@@ -127,10 +136,17 @@ def rolling_mean(values: Sequence[float], window: int) -> list[float]:
     return out
 
 
-def share_axis(values: Sequence[float], above: float = 0.02) -> tuple[float, float, list[float]]:
-    """Limits on 5-point steps that hold `values` (shares) with some room, and up to 7 ticks."""
+def share_axis(
+    values: Sequence[float], above: float = 0.02, headroom: float = 0.0
+) -> tuple[float, float, list[float]]:
+    """Limits on 5-point steps that hold `values` (shares) with some room, and up to 7 ticks.
+
+    `headroom` is the part of the axis to keep clear above the largest value, for a label there.
+    It is given up only where the axis would have to pass 100 percent.
+    """
     low = max(0, math.floor((min(values) - 0.02) * 20 + 1e-9))
-    high = min(20, math.ceil((max(values) + above) * 20 - 1e-9))
+    top = max(max(values) + above, (max(values) - headroom * low / 20) / (1 - headroom))
+    high = min(20, math.ceil(top * 20 - 1e-9))
     step = next(size for size in (1, 2, 4, 5, 10, 20) if (high - low) / size <= 6)
     return low / 20, high / 20, [tick / 20 for tick in range(low, high + 1, step)]
 
@@ -150,22 +166,6 @@ def wrap_to(text: str, inches: float, size: float) -> list[str]:
         else:
             lines.append(word)
     return lines
-
-
-def counted_runs(runs_dir: Path, pattern: re.Pattern[str]) -> list[Path]:
-    """Run folders fitting `pattern`, in name order, without a run that its -ga2 rerun replaced.
-
-    A run that goes out of memory is started again from step 0 under its -ga2 config, so when both
-    folders exist only the rerun counts as that seed.
-    """
-    if not runs_dir.is_dir():
-        return []
-    names = {path.name for path in runs_dir.iterdir() if path.is_dir()}
-    return [
-        runs_dir / name
-        for name in sorted(names)
-        if pattern.fullmatch(name) and SEED_SUFFIX.sub(r"-ga2-s\1", name) not in names - {name}
-    ]
 
 
 def score_summary(run_dir: Path, kind: str) -> dict[str, Any] | None:
@@ -666,12 +666,13 @@ def validation_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
     several = any(len(runs) > 1 for runs in lines.values())
     handles: list[Line2D] = []
     names: list[str] = []
-    ring = {"linestyle": "none", "marker": "o", "markerfacecolor": SURFACE}
+    # wider than a mean's dot and unfilled, so a ring that lands on a mean still shows both
+    ring = {"linestyle": "none", "marker": "o", "markerfacecolor": "none", "markersize": 9}
     if several:
         handles += [
             key_line(INK_2, linewidth=1.5, marker="o", markersize=5.5, markeredgecolor=SURFACE),
             key_line(INK_2, linewidth=0.9, alpha=0.55),
-            key_line(INK_2, **ring, markersize=5, markeredgewidth=1.2),
+            key_line(INK_2, **ring, markeredgewidth=1.2),
         ]
         names += ["seed mean", "single seed", "best step of a seed"]
     if start is not None:
@@ -682,8 +683,9 @@ def validation_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
         body,
         "Validation accuracy during training",
         "Share of the 300 held-out validation problems answered with the right number, scored "
-        "after every save. Step 0 is the untuned model. The weights kept for testing are the "
-        "ones from each seed's best step."
+        "after every save."
+        + (" Step 0 is the untuned model." if start is not None else "")
+        + " The weights kept for testing are the ones from each seed's best step."
         + (" Bars on a mean reach one standard deviation to each side." if several else ""),
         key=(handles, names) if handles else None,
     )
@@ -692,7 +694,7 @@ def validation_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
     for mean in means.values():
         for entry in mean.values():
             drawn += [entry["mean"] - (entry["std"] or 0.0), entry["mean"] + (entry["std"] or 0.0)]
-    low, high, ticks = share_axis(drawn, above=0.035)
+    low, high, ticks = share_axis(drawn, headroom=0.19)
     left, gap = MARGIN + 0.1 + text_inches("100%", 9), 0.45
     panel = (WIDTH - left - MARGIN - gap * (len(lines) - 1)) / len(lines)
     data: dict[str, Any] = {"untuned": start, "methods": {}}
@@ -710,7 +712,9 @@ def validation_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
         ax.set_xlabel("Training step", fontsize=9, color=INK_2, labelpad=4)
         ax.axhline(low, color=AXIS, linewidth=1.0, zorder=1)
         if start is not None:
-            ax.axhline(start, color=COLORS["untuned"], linewidth=1.5, zorder=2)
+            ax.axhline(
+                start, color=COLORS["untuned"], linewidth=1.5, zorder=2, gid=f"untuned:{method}"
+            )
         best = {run_id: best_step(run) for run_id, run in runs.items()}
         if len(runs) > 1:
             for run_id, run in runs.items():
@@ -756,7 +760,6 @@ def validation_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
                 [runs[run_id][step] for run_id, step in marked],
                 **ring,
                 color=color,
-                markersize=5,
                 markeredgewidth=1.2,
                 zorder=6,
                 clip_on=False,
@@ -922,6 +925,7 @@ def training_curves(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
             fontweight="bold",
             color=INK,
             annotation_clip=False,
+            path_effects=[withStroke(linewidth=3, foreground=SURFACE)],
             gid=f"end:{name}",
         )
         ax.set_title(heading, loc="left", fontsize=10, fontweight="bold", color=INK, pad=6)
@@ -1042,9 +1046,9 @@ def majority_vote(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
         "samples drawn at temperature 1.0, and the gray dot is how often one such sample is right.",
         key=(
             [
-                key_line(INK, **dot, markersize=7, markerfacecolor=SURFACE, markeredgewidth=1.5),
-                key_line(INK, **dot, markersize=7.5, markeredgecolor=SURFACE),
-                key_line(MUTED, **dot, markersize=4.5),
+                key_line(INK, **dot, markersize=10, markerfacecolor=SURFACE, markeredgewidth=1.5),
+                key_line(INK, **dot, markersize=7, markeredgecolor=SURFACE),
+                key_line(MUTED, **dot, markersize=3.5),
             ],
             ["greedy answer", "vote of 8 samples", "one sample"],
         ),
@@ -1064,7 +1068,7 @@ def majority_vote(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
             [row["greedy"]],
             [position],
             **dot,
-            markersize=7,
+            markersize=10,
             markerfacecolor=SURFACE,
             markeredgecolor=color,
             markeredgewidth=1.5,
@@ -1075,19 +1079,19 @@ def majority_vote(runs_dir: Path) -> tuple[Figure, dict[str, Any]]:
             [row["vote"]],
             [position],
             **dot,
-            markersize=7.5,
+            markersize=7,
             markerfacecolor=color,
             markeredgecolor=SURFACE,
             markeredgewidth=1.5,
             zorder=4,
             gid=f"vote:{run_id}",
         )
-        # drawn last and small, so it still shows when it lands on one of the other two marks
+        # ring, dot, and small dot nest, so all three show even where the scores are equal
         ax.plot(
             [row["sample"]],
             [position],
             **dot,
-            markersize=4.5,
+            markersize=3.5,
             color=MUTED,
             zorder=5,
             gid=f"sample:{run_id}",
@@ -1112,12 +1116,15 @@ FIGURES: tuple[tuple[str, Callable[[Path], tuple[Figure, dict[str, Any]]]], ...]
 def draw_all(runs_dir: Path, out_dir: Path) -> dict[str, Any]:
     """Draw every figure the saved runs allow; returns what was drawn, skipped, and unreadable.
 
-    A figure that is skipped or unreadable loses any PNG an earlier call left for it, so the folder
-    never shows a figure the current runs do not support.
+    When at least one figure is drawn, a figure that is skipped or unreadable loses any PNG an
+    earlier call left for it, so the folder never shows a figure the current runs do not support.
+    When nothing can be drawn the folder is left as it is, since `runs_dir` is then most likely
+    not the folder that was meant.
     """
     drawn: dict[str, Any] = {}
     skipped: dict[str, str] = {}
     failed: dict[str, str] = {}
+    undrawn: list[Path] = []
     with matplotlib.rc_context(FONT):
         for name, build in FIGURES:
             target = out_dir / f"{name}.png"
@@ -1135,11 +1142,13 @@ def draw_all(runs_dir: Path, out_dir: Path) -> dict[str, Any]:
                 drawn[name] = data
                 LOGGER.info("wrote %s", target)
                 continue
+            undrawn.append(target)
+    result = {"figures": drawn, "skipped": skipped, "failed": failed}
+    if drawn:
+        for target in undrawn:
             if target.is_file():
                 target.unlink()
                 LOGGER.info("removed the earlier %s", target)
-    result = {"figures": drawn, "skipped": skipped, "failed": failed}
-    if out_dir.is_dir():
         write_json(out_dir / DATA_FILE, result)
     return result
 

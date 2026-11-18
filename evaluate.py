@@ -49,6 +49,7 @@ from utils import (
     RESULTS_DIR,
     RUNS_DIR,
     SUMMARY_PATH,
+    counted_runs,
     device_name,
     is_out_of_memory,
     library_versions,
@@ -492,8 +493,8 @@ def method_report(runs_dir: Path = RUNS_DIR) -> dict[str, Any]:
     for method, pattern in METHOD_RUNS.items():
         scored = [
             path
-            for path in sorted(runs_dir.iterdir() if runs_dir.is_dir() else [])
-            if pattern.fullmatch(path.name) and any((path / "eval").glob("test_step*.jsonl"))
+            for path in counted_runs(runs_dir, pattern)
+            if any((path / "eval").glob("test_step*.jsonl"))
         ]
         if not scored:
             continue

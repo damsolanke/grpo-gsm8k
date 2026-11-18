@@ -300,6 +300,17 @@ def test_method_report_seed_means_and_gaps(tmp_path: Path) -> None:
     assert gap["low"] > 0.0
 
 
+def test_method_report_counts_a_seed_once_when_its_rerun_exists(tmp_path: Path) -> None:
+    """With a batch-32 run and its -ga2 rerun both scored, the rerun alone is that seed."""
+    write_test_scores(tmp_path, "untuned", 0, range(100, 500))
+    write_test_scores(tmp_path, "grpo-g8-s1", 150, range(100, 600))
+    write_test_scores(tmp_path, "grpo-g8-s2", 150, range(100, 400))
+    write_test_scores(tmp_path, "grpo-g8-ga2-s2", 150, range(100, 700))
+    report = method_report(tmp_path)
+    assert report["methods"]["grpo"]["runs"] == ["grpo-g8-ga2-s2", "grpo-g8-s1"]
+    assert report["gaps"]["grpo-untuned"]["seeds"] == [2, 1]
+
+
 def test_write_report_before_any_test_score(tmp_path: Path) -> None:
     """With nothing scored yet the report is empty, not an error."""
     report = write_report(tmp_path / "runs", tmp_path / "report.json")
