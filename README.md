@@ -2,7 +2,7 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification submitted for the course, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. The Gradio page (`demo.py`) is in too. Still to come are the final figures.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. The Gradio page (`demo.py`) and the script that draws the final figures (`figures.py`) are in too. Still to come are the remaining training runs and the figures drawn from their scores.
 
 ## Layout
 
@@ -15,10 +15,11 @@ Phase 1 covers the fixed data splits and chat prompts, the answer parser and rew
 | `train_sft.py` | the SFT baseline through `SFTTrainer`, its loss log, and the step cap |
 | `utils.py` | seeding, config schema checks, logging, versions, and result files |
 | `demo.py` | the Gradio page that shows the untuned and a trained model answering one problem side by side |
+| `figures.py` | the final figures, drawn with matplotlib from saved scores |
 | `configs/` | `grpo-sanity.yaml`, `grpo-g8.yaml`, the three ablations, and `sft.yaml` with its timing run, plus `-ga2` copies that split each batch in two |
 | `data/splits.json` | the committed split, built once and never regenerated |
 | `data/probe.jsonl` | the 500 probe problems, also built once from seed 0 |
-| `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, scoring, and the SFT step cap |
+| `tests/` | pytest cases for extraction, rewards, splits, prompts, configs, scoring, the SFT step cap, and the figures |
 | `kaggle/` | the Phase 1 runner for a T4 kernel, its dataset tooling, and the Phase 2 runner in `phase2/` |
 
 ## Setup
@@ -63,6 +64,7 @@ python train_grpo.py --config configs/grpo-g4.yaml --seed 1              # one o
 python evaluate.py --probe --checkpoint runs/grpo-g8-s1/best             # the 500 probe problems
 python evaluate.py --final --maj8 --checkpoint runs/grpo-g8-s1/best      # majority vote of 8 samples
 python evaluate.py --report                                              # seed means and method gaps
+python figures.py                                                        # the figures, from saved scores
 ```
 
 A run id is the config file name plus the seed, such as `grpo-g8-s1`. Any change to reward, prompt, or length needs a new config file. Rerunning a command with the same id resumes from the newest checkpoint, and a run whose saved config no longer matches the file refuses to start. A run that already finished is left as it is, because the Trainer takes one more step when it resumes from a checkpoint already at `max_steps`.
@@ -99,6 +101,22 @@ The second sign is checked at every save. It compares the mean training reward o
 
 `python evaluate.py --report` loads no model. It reads each run's saved greedy test records and writes `results/report.json`. Every method's accuracy on the 1,219 unseen problems is given as a seed mean and standard deviation. Runs named `grpo-g8-s<seed>` or `sft-s<seed>` count toward their method, a `-ga2` fallback stands in for its original, and ablation runs are left out. Each gap between two methods carries a 95 percent paired bootstrap interval. It comes from 10,000 resamples of the problems, with correctness averaged over seeds first and each problem's two scores kept together.
 
+## Figures
+
+`python figures.py` loads no model either. It reads the saved scores under `runs/` and writes PNG files to `results/figures/`, with `figures.json` beside them holding every number that was drawn. A figure whose runs are not scored yet is skipped with a log line, so the command works at any point of Phase 2.
+
+| File | What it shows |
+|---|---|
+| `test_accuracy.png` | each method's accuracy on the 1,219 unseen test problems |
+| `method_gaps.png` | each gap between two methods with its bootstrap interval |
+| `validation_curves.png` | validation accuracy at every save, for GRPO and for SFT |
+| `training_curves.png` | GRPO training reward and completion length, each as a mean over the last 20 steps |
+| `ablations.png` | the three ablations beside the main setting, by accuracy, format compliance, and length |
+| `probe_accuracy.png` | each method's accuracy on the 500 probe problems |
+| `majority_vote.png` | greedy accuracy against maj@8 for every model that has both scores |
+
+A method keeps one color in every figure, blue for GRPO, orange for SFT, and green for the untuned model. The three were checked as a set for red-green and blue-yellow color blindness. Where a method has several seeds, the mark is their mean and the line through it reaches one standard deviation to each side. Bars start at zero. Text stays black or gray, so color only ever marks a method.
+
 ## Demo page
 
 `demo.py` serves a local Gradio page on the laptop. It needs gradio, which is pinned in `requirements-demo.txt` and kept out of `requirements.txt` so that Kaggle sessions never install it.
@@ -123,7 +141,7 @@ Everything for one run sits in `runs/<run_id>/`.
 - `timing.json` adds up training time across sessions, and the sanity run also writes `sanity.json`.
 - `monitor/` appears only when a reward-hacking watch fires, with `events.jsonl` and one file of completions per event.
 
-After every save the callback scores the 300 validation problems in `eval()` mode under `torch.no_grad()`, then hands the model back in `train()` mode. A new `best/` replaces the old one only when flexible accuracy beats the best so far, so on a tie the earlier step stays. `results/summary.csv` gets one row per method run. Training fills `best_step` and `t4_hours`, and `evaluate.py --final` fills the test columns.
+After every save the callback scores the 300 validation problems in `eval()` mode under `torch.no_grad()`, then hands the model back in `train()` mode. A new `best/` replaces the old one only when flexible accuracy beats the best so far, so on a tie the earlier step stays. `results/summary.csv` gets one row per method run. Training fills `best_step` and `t4_hours`, and `evaluate.py --final` fills the test columns. The figures and the numbers behind them go to `results/figures/`.
 
 ## Kaggle
 
