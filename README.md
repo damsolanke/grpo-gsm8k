@@ -2,7 +2,29 @@
 
 This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GRPO (Group Relative Policy Optimization) through TRL's `GRPOTrainer`, then scores it with one shared answer parser. Built as the course project for COSC-4361 / MSAIS-5305 Deep Learning in Fall 2026, it follows the project specification submitted for the course, which is the binding reference for every setting here. Training runs in float32 on a single Kaggle T4. Tests and small evaluations run on an Apple M4 Max through PyTorch MPS.
 
-Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 is under way. The SFT baseline (`train_sft.py`), the configs for the three ablations, the probe set, and maj@8 voting are in. The report that compares methods, the reward-hacking watches, and the Kaggle runner for the remaining runs are in as well. The Gradio page (`demo.py`) and the script that draws the final figures (`figures.py`) are in too. Still to come are the remaining training runs and the figures drawn from their scores.
+Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 adds the SFT baseline (`train_sft.py`), GRPO seeds 2 and 3, three ablations, the probe set, maj@8 voting, the report that compares methods, the reward-hacking watches, the Kaggle runner for the remaining runs, the Gradio page (`demo.py`), and the figures (`figures.py`). Both phases are finished, and the final scores are below.
+
+## Results
+
+Every run finished by November 19, 2026, after 37.3 T4 hours over Phase 1 and four Phase 2 sessions. Test accuracy is the share of the 1,219 unseen test problems answered with the right number, from greedy decoding with up to 384 new tokens, each trained run scored once at its best validation step. The files behind this section are in `results/`.
+
+| Method | Runs | Test accuracy | maj@8, seed 1 | Probe accuracy |
+|---|---|---|---|---|
+| Untuned | 1 | 35.9% | 36.6% | 34.8% |
+| SFT | 3 seeds | 35.4% (36.1, 33.1, 36.9) | 43.2% | 73.1% |
+| GRPO | 3 seeds | 43.5% (42.3, 46.4, 41.8) | 52.9% | 81.7% |
+
+GRPO is ahead of the untuned model by 7.6 points, with a 95 percent paired bootstrap interval of 5.0 to 10.3, and ahead of SFT by 8.2 points (6.2 to 10.1). SFT against the untuned model is -0.6 points (-3.4 to 2.2), so SFT on the GSM8K rationales gave no measurable gain at this budget. Voting over 8 samples at temperature 1.0 adds 10.6 points for GRPO seed 1, 7.1 for SFT seed 1, and 0.7 for the untuned model.
+
+![Accuracy on the 1,219 unseen test problems](results/figures/test_accuracy.png)
+
+Each ablation ran once with seed 1. Groups of 4 scored 45.8%, the KL term 46.2%, and the format bonus 45.5%. All three sit inside the range of the main setting's three seeds (41.8 to 46.4), so one run each cannot separate a change from seed variance. Their probe scores were 91.8%, 91.8%, and 85.8%.
+
+![What each change to GRPO did](results/figures/ablations.png)
+
+No GRPO run ends its answers with a `####` line, so strict accuracy is 0 for every GRPO run, while SFT keeps the format in about 99 percent of answers. The saved test records show why. The untuned model already preferred `\boxed{}`, in 56 percent of its test answers and with 52 percent of those right. Its `####` answers, 22 percent of the total, were mostly one-line guesses with a median of 6 tokens, and 6 percent of them were right. GRPO rewards the flexible parse only, so it kept the boxed style. In `grpo-g8-format.yaml` the 0.1 bonus was earned on 2 of the 32 completions at step 1 and on none in the 299 steps after it, so it never shaped the policy.
+
+![What a vote of 8 samples adds](results/figures/majority_vote.png)
 
 ## Layout
 
@@ -172,7 +194,7 @@ Its plan is a fixed list. It scores GRPO seed 1 on the test split and the probe 
 
 A job starts only when its time estimate fits into what is left of `SESSION_HOURS`, which is 10.5 so that a slow run still ends before Kaggle's 12-hour stop. Lowering it caps how much of the weekly GPU quota one session takes. An SFT run is estimated from its timing run, and until that exists from its cap of one GRPO run's time. A stage still running 11.3 hours into the session is stopped, so the kernel closes by itself and keeps its output. A training run stopped that way resumes from its checkpoint in the next session.
 
-Disk space is the tighter limit. The session disk had 20.9 GB free in Phase 1. A float32 checkpoint with optimizer state is 5.9 GB and `best/` is 2 GB, and the Trainer in transformers 5.16.1 writes a new checkpoint before it deletes the old one. By that arithmetic a training run holds 13.8 GB at its peak, a figure worked out from file sizes and not yet measured on Kaggle. A training job therefore starts only when 15.5 GB are free, which allows three training runs in a session when no other weights are kept. The first session took 8.6 T4 hours for two GRPO runs of about 3.7 hours each and their scoring, and the timing run puts an SFT run at about 2.5 hours, so the whole plan should come to about 37 T4 hours over five sessions.
+Disk space is the tighter limit. The session disk had 20.9 GB free in Phase 1. A float32 checkpoint with optimizer state is 5.9 GB and `best/` is 2 GB, and the Trainer in transformers 5.16.1 writes a new checkpoint before it deletes the old one. By that arithmetic a training run holds 13.8 GB at its peak, a figure worked out from file sizes and not yet measured on Kaggle. A training job therefore starts only when 15.5 GB are free, which allows three training runs in a session when no other weights are kept. The first session took 8.6 T4 hours for two GRPO runs of about 3.7 hours each and their scoring, and the timing run puts an SFT run at about 2.5 hours, so the whole plan was put at about 37 T4 hours over five sessions. It took 33.2 T4 hours over four sessions, and 37.3 with Phase 1.
 
 Earlier outputs are restored whatever else happens, so a session that stops early still passes them on. Logs, scores, and `results/` are copied, the Phase 1 output first, so the newer copies from the session before are the ones kept. Kaggle can mount the two outputs under paths that sort either way round, and in session 3 Phase 1's older `summary.csv` and `t4_hours.json` replaced the newer ones. Each session's report now rebuilds the first, and the runner puts any session missing from the second back from `results/phase2_status.json`. Weights are read in place from the attached input, with two exceptions. An unfinished run brings its checkpoint and `best/` along and resumes. A finished run that still has a score or its maj@8 vote to come has its `best/` copied into the new output, because the next session attaches only the output of the session before it. A finished run loses its checkpoints. A run that goes out of GPU memory moves its logs to `runs/failed/` and starts again from step 0 with its `-ga2` config, and any other failure is recorded and not retried in that session. `results/phase2_status.json` lists every session and job.
 
