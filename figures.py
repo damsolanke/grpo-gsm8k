@@ -450,7 +450,11 @@ def seed_marks(
 
 
 def end_label(ax: Axes, x: float, y: float, main: str, detail: str, gid: str) -> None:
-    """A value just right of `x` on a row: `main` in bold ink, `detail` after it in gray."""
+    """A value just right of `x` on a row: `main` in bold ink, `detail` after it in gray.
+
+    Both parts sit on a patch of the surface color, so a gridline that reaches the label breaks
+    around the text instead of running through it.
+    """
     first = ax.annotate(
         main,
         xy=(x, y),
@@ -460,6 +464,7 @@ def end_label(ax: Axes, x: float, y: float, main: str, detail: str, gid: str) ->
         fontsize=10,
         fontweight="bold",
         color=INK,
+        bbox={"boxstyle": "square,pad=0.15", "facecolor": SURFACE, "edgecolor": "none"},
         annotation_clip=False,
         gid=f"value:{gid}",
     )
@@ -473,6 +478,7 @@ def end_label(ax: Axes, x: float, y: float, main: str, detail: str, gid: str) ->
             va="center",
             fontsize=9,
             color=INK_2,
+            bbox={"boxstyle": "square,pad=0.15", "facecolor": SURFACE, "edgecolor": "none"},
             annotation_clip=False,
             gid=f"detail:{gid}",
         )
