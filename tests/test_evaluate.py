@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import evaluate
 from evaluate import (
     MAJ_SAMPLES,
     UNTUNED_RUN_ID,
@@ -19,6 +20,7 @@ from evaluate import (
     parse_args,
     primary_correctness,
     records_stem,
+    refresh_summary,
     resolve_checkpoint,
     score_record,
     subset_metrics,
@@ -318,3 +320,93 @@ def test_write_report_before_any_test_score(tmp_path: Path) -> None:
     assert read_json(tmp_path / "report.json") == report
     with pytest.raises(SystemExit):
         parse_args(["--report", "--final"])
+
+
+def test_report_fills_the_summary_again_from_saved_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows that a carried-over summary.csv lost come back from the summaries saved in runs/."""
+    runs, path = tmp_path / "runs", tmp_path / "results" / "summary.csv"
+    subsets = {
+        "primary_1219": {
+            "acc_flex": 0.4643,
+            "acc_strict": 0.0,
+            "format_rate": 0.0,
+            "mean_len": 270.8983,
+            "trunc_rate": 0.1239,
+        },
+        "all_1319": {"acc_flex": 0.4625},
+    }
+    untuned = runs / UNTUNED_RUN_ID / "eval"
+    write_json(untuned / "test_step0.json", {"step": 0, "subsets": subsets})
+    vote = {"step": 0, "subsets": {"primary_1219": {"acc_maj": 0.3659}}}
+    write_json(untuned / "test_step0_maj8.json", vote)
+    write_json(untuned / "probe_step0.json", {"step": 0, "acc_flex": 0.348})
+    seed2 = runs / "grpo-g8-s2"
+    write_json(seed2 / "timing.json", {"train_hours": 3.6394})
+    (seed2 / "config.yaml").write_text("method: grpo\nseed: 2\n")
+    write_json(seed2 / "eval" / "test_step250.json", {"step": 250, "subsets": subsets})
+    write_json(seed2 / "eval" / "probe_step250.json", {"step": 250, "acc_flex": 0.844})
+    seed_vote = {"step": 250, "subsets": {"primary_1219": {"acc_maj": 0.4711}}}
+    write_json(seed2 / "eval" / "test_step250_maj8.json", seed_vote)
+    # Files from another step sort after this row's, so taking the last file would be caught.
+    write_json(seed2 / "eval" / "probe_step300.json", {"step": 300, "acc_flex": 0.1})
+    other_vote = {"step": 300, "subsets": {"primary_1219": {"acc_maj": 0.2}}}
+    write_json(seed2 / "eval" / "test_step300_maj8.json", other_vote)
+    write_json(runs / "grpo-sanity-s1" / "eval" / "validation_step30.json", {"step": 30})
+    write_json(runs / "broken-s1" / "eval" / "test_step10.json", {"step": 10})
+    hourless = runs / "grpo-g8-s3"  # its timing.json lacks train_hours
+    write_json(hourless / "timing.json", {"sessions": []})
+    write_json(hourless / "eval" / "test_step250.json", {"step": 250, "subsets": subsets})
+    path.parent.mkdir(parents=True)
+    path.write_text("run_id,method,maj8\nuntuned,untuned,\n")  # an older output's file
+    monkeypatch.setattr(evaluate, "setup_logging", lambda log_file=None: None)
+    assert evaluate.main(["--report", "--runs-dir", str(runs), "--summary", str(path)]) == 0
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = {row["run_id"]: row for row in csv.DictReader(handle)}
+    assert sorted(rows) == ["grpo-g8-s2", "untuned"]  # no test score or unreadable: no row
+    first = rows["untuned"]
+    assert (first["method"], first["t4_hours"], first["best_step"]) == ("untuned", "0.0", "")
+    assert (first["maj8"], first["probe_acc"], first["acc_flex_1219"]) == (
+        "0.3659",
+        "0.348",
+        "0.4643",
+    )
+    seed = rows["grpo-g8-s2"]
+    assert (seed["method"], seed["seed"], seed["best_step"], seed["t4_hours"]) == (
+        "grpo",
+        "2",
+        "250",
+        "3.6394",
+    )
+    assert (seed["probe_acc"], seed["maj8"], seed["acc_flex_1319"]) == ("0.844", "0.4711", "0.4625")
+    assert read_json(path.with_name("report.json"))["methods"] == {}
+    before = path.read_text()
+    assert refresh_summary(runs, path) == ["grpo-g8-s2", "untuned"]
+    assert path.read_text() == before  # filling again changes nothing
+    assert refresh_summary(tmp_path / "missing", path) == []
+
+
+def test_the_summary_is_filled_even_when_the_report_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report that raises still leaves the rebuilt table behind, and the error still shows."""
+    runs, path = tmp_path / "runs", tmp_path / "results" / "summary.csv"
+    write_test_scores(runs, "sft-s1", 1347, range(100, 700))
+    write_test_scores(runs, "sft-s1", 1200, range(100, 700))  # two greedy files break the report
+    subsets = {
+        "primary_1219": {
+            "acc_flex": 0.361,
+            "acc_strict": 0.361,
+            "format_rate": 0.9885,
+            "mean_len": 96.0312,
+            "trunc_rate": 0.0098,
+        },
+        "all_1319": {"acc_flex": 0.3578},
+    }
+    write_json(runs / "untuned" / "eval" / "test_step0.json", {"step": 0, "subsets": subsets})
+    monkeypatch.setattr(evaluate, "setup_logging", lambda log_file=None: None)
+    with pytest.raises(ValueError, match="expected one greedy test file"):
+        evaluate.main(["--report", "--runs-dir", str(runs), "--summary", str(path)])
+    with path.open(newline="", encoding="utf-8") as handle:
+        assert [row["run_id"] for row in csv.DictReader(handle)] == ["untuned"]

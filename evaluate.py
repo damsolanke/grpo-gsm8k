@@ -17,7 +17,9 @@ split, and it also fills that run's row of results/summary.csv. `--probe` fills 
 `--report` loads no model. It reads each run's saved greedy test records, reports every method's
 accuracy on the 1,219 unseen problems as a seed mean and standard deviation, and puts a 95 percent
 paired bootstrap interval over problems (10,000 resamples of seed-averaged correctness) on each gap
-between methods. The result goes to results/report.json.
+between methods. The result goes to results/report.json. It then fills results/summary.csv again
+from every run's saved summaries, so the table lists every scored run even when the file was carried
+over from an older output.
 """
 
 from __future__ import annotations
@@ -611,7 +613,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.report:
         setup_logging()
-        write_report(args.runs_dir, args.summary.with_name(REPORT_PATH.name))
+        try:
+            write_report(args.runs_dir, args.summary.with_name(REPORT_PATH.name))
+        finally:
+            # The table is rebuilt even when the report cannot be computed.
+            filled = refresh_summary(args.runs_dir, args.summary)
+            LOGGER.info("%s filled from saved scores for %s", args.summary, filled)
         return 0
     info = resolve_checkpoint(args.checkpoint, args.run_id)
     run_dir = args.runs_dir / info.run_id
@@ -719,13 +726,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def write_summary_row(
-    info: CheckpointInfo, subsets: Mapping[str, Mapping[str, Any]], path: Path
-) -> None:
-    """Fill a run's summary.csv row from its test scores; rates and length use the 1,219 set."""
+def greedy_cells(subsets: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Summary columns of a greedy test pass; rates and length use the 1,219 set."""
     primary, full = subsets["primary_1219"], subsets["all_1319"]
-    row: dict[str, Any] = {
-        "run_id": info.run_id,
+    return {
         "acc_flex_1219": primary["acc_flex"],
         "acc_strict_1219": primary["acc_strict"],
         "acc_flex_1319": full["acc_flex"],
@@ -733,7 +737,60 @@ def write_summary_row(
         "mean_len": primary["mean_len"],
         "trunc_rate": primary["trunc_rate"],
     }
-    write_summary_cells(info, row, path)
+
+
+def write_summary_row(
+    info: CheckpointInfo, subsets: Mapping[str, Mapping[str, Any]], path: Path
+) -> None:
+    """Fill a run's summary.csv row from its test scores."""
+    write_summary_cells(info, greedy_cells(subsets), path)
+
+
+def refresh_summary(runs_dir: Path, path: Path) -> list[str]:
+    """Fill summary.csv again from every run's saved test, maj@8, and probe summaries.
+
+    Scoring fills a run's row as it goes, so a summary.csv carried over from an older output can
+    lack rows that runs/ still holds. A run gets a row when it has its one greedy test summary; the
+    probe and maj@8 cells come from the summaries at the same step. Returns the run ids filled.
+    """
+    filled: list[str] = []
+    if not runs_dir.is_dir():
+        return filled
+    for run_dir in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
+        eval_dir = run_dir / "eval"
+        tests = sorted(
+            p
+            for p in eval_dir.glob("test_step*.json")
+            if re.fullmatch(r"test_step\d+\.json", p.name)
+        )
+        if len(tests) != 1:
+            continue
+        try:
+            test = read_json(tests[0])
+            step = int(test["step"])
+            cells = greedy_cells(test["subsets"])
+            vote, probe = (
+                eval_dir / f"test_step{step}_maj8.json",
+                eval_dir / f"probe_step{step}.json",
+            )
+            if vote.is_file():
+                cells["maj8"] = read_json(vote)["subsets"]["primary_1219"]["acc_maj"]
+            if probe.is_file():
+                cells["probe_acc"] = read_json(probe)["acc_flex"]
+            source = None if run_dir.name == UNTUNED_RUN_ID else run_dir
+            if source is not None:
+                cells["best_step"] = step
+            # The run's own files (config.yaml, timing.json) are read here too.
+            write_summary_cells(CheckpointInfo(run_dir.name, step, source), cells, path)
+        except (KeyError, TypeError, ValueError) as exc:
+            LOGGER.warning(
+                "%s: a saved file is unreadable (%r); its row is left as it was",
+                run_dir.name,
+                exc,
+            )
+            continue
+        filled.append(run_dir.name)
+    return filled
 
 
 def write_summary_cells(info: CheckpointInfo, cells: Mapping[str, Any], path: Path) -> None:

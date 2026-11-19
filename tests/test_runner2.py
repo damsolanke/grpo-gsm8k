@@ -215,6 +215,76 @@ def test_restore_copies_logs_and_only_the_weights_a_later_session_needs(
     assert [session["outcome"] for session in saved["sessions"]] == ["x", "running"]
 
 
+def test_the_session_before_wins_over_phase1_whichever_way_the_mounts_sort(
+    phase2: ModuleType, tmp_path: Path
+) -> None:
+    """Phase 1's older results/ and logs never overwrite the newer copies of the session before."""
+    phase1 = phase1_output(tmp_path / "input" / "notebooks" / "adesolanke")
+    write(phase1 / "grpo-g8-s1" / "eval.log", "validation\n")
+    write(phase1.parent / "results" / "t4_hours.json", {"sessions": [{"hours": 4.085}]})
+    # Session 3 found session 2 at /kaggle/input/grpo-gsm8k-phase2b, which sorts before Phase 1.
+    before = tmp_path / "input" / "grpo-gsm8k-phase2b" / "grpo-gsm8k"
+    shutil.copytree(phase1.parent, before)
+    write(before / "runs" / "grpo-g8-s1" / "eval.log", "validation\ntest\nprobe\n")
+    write(before / "results" / "summary.csv", "run_id\nuntuned\ngrpo-g8-s2\n")
+    write(before / "results" / "t4_hours.json", {"sessions": [{"hours": 4.085}, {"hours": 8.581}]})
+    shutil.rmtree(before / "runs" / "grpo-g8-s1" / "best")
+    shutil.rmtree(before / "runs" / "grpo-g8-s1" / "checkpoints")
+    folders = phase2.input_folders()
+    assert folders.index(before) < folders.index(phase1.parent)
+    weights = phase2.restore_outputs()
+    results, runs = phase2.REPO / "results", phase2.REPO / "runs"
+    assert (results / "summary.csv").read_text() == "run_id\nuntuned\ngrpo-g8-s2\n"
+    assert len(json.loads((results / "t4_hours.json").read_text())["sessions"]) == 2
+    assert (runs / "grpo-g8-s1" / "eval.log").read_text() == "validation\ntest\nprobe\n"
+    assert weights == {"grpo-g8-s1": phase1 / "grpo-g8-s1" / "best"}
+
+
+def test_hours_of_earlier_sessions_missing_from_the_record_are_put_back(
+    phase2: ModuleType,
+) -> None:
+    """A t4_hours.json that lost sessions 1 and 2 gets them back from the status record."""
+    results = phase2.REPO / "results"
+    phase1 = {"started": "2026-11-17T21:04:15+00:00", "hours": 4.085}
+    third = {"started": "2026-11-19T00:01:37+00:00", "ended": "2026-11-19T08:33:03+00:00"}
+    write(results / "t4_hours.json", {"sessions": [phase1, {**third, "hours": 8.524}]})
+    status = phase2.Status()
+    status.session["started"] = "2026-11-19T09:00:00+00:00"
+    status.earlier = [
+        {
+            "started": "2026-11-18T05:30:57+00:00",
+            "ended": "2026-11-18T14:05:49+00:00",
+            "gpus": ["Tesla T4"],
+            "jobs": [{"name": "pytest", "minutes": 1.0}],
+        },
+        {"started": "2026-11-18T14:37:30+00:00", "ended": "2026-11-18T23:53:45+00:00", "jobs": []},
+        {**third, "jobs": []},
+        {
+            "started": "2026-11-19T08:40:00+00:00",
+            "jobs": [],
+        },  # never ended, so its hours are unknown
+    ]
+    phase2.record_hours(status, ["Tesla T4"])
+    hours = json.loads((results / "t4_hours.json").read_text())
+    sessions = hours["sessions"]
+    assert [s["started"][:13] for s in sessions] == [
+        "2026-11-17T21",
+        "2026-11-18T05",
+        "2026-11-18T14",
+        "2026-11-19T00",
+        "2026-11-19T09",
+    ]
+    assert [s["hours"] for s in sessions[:4]] == [4.085, 8.581, 9.271, 8.524]
+    assert sessions[1]["rebuilt_from"] == "phase2_status.json" and sessions[1]["phase"] == 2
+    assert sessions[1]["job_minutes"] == {"pytest": 1.0} and sessions[1]["gpus"] == ["Tesla T4"]
+    assert "rebuilt_from" not in sessions[3] and "rebuilt_from" not in sessions[4]
+    assert hours["total_session_hours"] == pytest.approx(30.461 + sessions[4]["hours"], abs=1e-3)
+    # A session not in the file yet, with an end time that cannot be read.
+    status.earlier = [{"started": "2026-11-19T08:40:00+00:00", "ended": "not a time"}]
+    phase2.record_hours(status, ["Tesla T4"])  # reported in the log, never raised
+    assert len(json.loads((results / "t4_hours.json").read_text())["sessions"]) == 6
+
+
 def test_a_roomy_session_runs_the_whole_plan_in_order(
     phase2: ModuleType, base: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

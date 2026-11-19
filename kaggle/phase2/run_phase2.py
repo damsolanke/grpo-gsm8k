@@ -43,6 +43,7 @@ import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -303,6 +304,11 @@ def score_file(run_dir: Path, what: str) -> Path | None:
     return files[-1] if files else None
 
 
+def always_attached(path: Path) -> bool:
+    """True for a path inside a kernel output that every session attaches (Phase 1's)."""
+    return any(part in ALWAYS_ATTACHED for part in path.parts)
+
+
 def needed_later(run_id: str, run_dir: Path) -> bool:
     """Whether a finished run's best/ still has a use: a greedy score, or seed 1's maj@8 vote."""
     if score_file(run_dir, "test") is None or score_file(run_dir, "probe") is None:
@@ -318,9 +324,13 @@ def restore_outputs() -> dict[str, Path]:
     exceptions. A planned run that has not finished brings its checkpoint and best/ along and
     resumes. A finished run with a score or a maj@8 vote still to come has its best/ copied, because
     a later session attaches only this session's output and could not reach it otherwise.
+
+    The Phase 1 output is copied first. The session before passes everything from Phase 1 on with
+    what came after, so its copies of results/ and of the logs have to be the ones left standing.
+    Kaggle mounts the two outputs under paths that can sort either way round.
     """
     sources: dict[str, Path] = {}
-    for folder in input_folders():
+    for folder in sorted(input_folders(), key=lambda path: not always_attached(path)):
         if folder.name != "grpo-gsm8k" or not (folder / "runs").is_dir():
             continue
         for run_dir in sorted(p for p in (folder / "runs").iterdir() if p.is_dir()):
@@ -356,8 +366,7 @@ def restore_outputs() -> dict[str, Path]:
         if not has_weights(run_dir):
             continue
         weights[run_id] = run_dir / "best"
-        always = any(part in ALWAYS_ATTACHED for part in run_dir.parts)
-        if always or not needed_later(run_id, target):
+        if always_attached(run_dir) or not needed_later(run_id, target):
             continue
         if free_gb(WORK) < BEST_GB + DISK_MARGIN_GB:
             LOGGER.warning("no room to copy %s/best for a later session", run_id)
@@ -669,12 +678,49 @@ def fallback_run(job: Job) -> str:
     return f"{Path(job.fallback).stem}-s{job.seed}" if job.fallback else ""
 
 
+def earlier_hours(
+    recorded: list[dict[str, Any]], earlier: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Hour records for earlier Phase 2 sessions that t4_hours.json lacks, from the status record.
+
+    The hours come from each session's start and end time, which is how this session counts its own.
+    """
+    known = {session.get("started") for session in recorded}
+    added = []
+    for session in earlier:
+        if session.get("started") in known or not session.get("ended"):
+            continue
+        seconds = (
+            datetime.fromisoformat(session["ended"]) - datetime.fromisoformat(session["started"])
+        ).total_seconds()
+        added.append(
+            {
+                "started": session["started"],
+                "ended": session["ended"],
+                "gpus": session.get("gpus", []),
+                "hours": round(seconds / 3600, 3),
+                "phase": 2,
+                "job_minutes": {job["name"]: job["minutes"] for job in session.get("jobs", [])},
+                "rebuilt_from": "phase2_status.json",
+            }
+        )
+    return added
+
+
 def record_hours(status: Status, gpus: list[str]) -> None:
-    """Append this session's wall-clock GPU hours to results/t4_hours.json."""
+    """Append this session's wall-clock GPU hours to results/t4_hours.json.
+
+    An earlier Phase 2 session missing from the file is put back from the status record first, so a
+    file that an older output overwrote heals in the next session.
+    """
     if not REPO.is_dir():
         return
     path = REPO / "results" / "t4_hours.json"
     hours = read_json(path) or {"sessions": []}
+    try:
+        hours["sessions"].extend(earlier_hours(hours["sessions"], status.earlier))
+    except Exception as exc:  # this session's own hours still have to be saved
+        LOGGER.warning("earlier sessions were not put back into %s: %r", path, exc)
     hours["sessions"].append(
         {
             "started": status.session["started"],
@@ -685,6 +731,7 @@ def record_hours(status: Status, gpus: list[str]) -> None:
             "job_minutes": {job["name"]: job["minutes"] for job in status.session["jobs"]},
         }
     )
+    hours["sessions"].sort(key=lambda session: str(session.get("started", "")))
     hours["total_session_hours"] = round(sum(s["hours"] for s in hours["sessions"]), 3)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(hours, indent=2) + "\n", encoding="utf-8")
