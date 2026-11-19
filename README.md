@@ -4,6 +4,16 @@ This repository trains Qwen2.5-0.5B-Instruct on GSM8K math word problems with GR
 
 Phase 1 covers the fixed data splits and chat prompts, the answer parser and rewards with tests, greedy scoring of the untuned model, a 30-step sanity run, and the 300-step run that counts as GRPO seed 1. Phase 2 adds the SFT baseline (`train_sft.py`), GRPO seeds 2 and 3, three ablations, the probe set, maj@8 voting, the report that compares methods, the reward-hacking watches, the Kaggle runner for the remaining runs, the Gradio page (`demo.py`), and the figures (`figures.py`). Both phases are finished, and the final scores are below.
 
+## Team
+
+This is an individual project, so every commit in the history is the author's own.
+
+| Name | GitHub username |
+|---|---|
+| Adedamola Solanke | damsolanke |
+
+The Setup section below installs the pinned environment, Running lists the commands that train and score each method, and Demo page starts the side-by-side page.
+
 ## Results
 
 Every run finished by November 19, 2026, after 37.3 T4 hours over Phase 1 and four Phase 2 sessions. Test accuracy is the share of the 1,219 unseen test problems answered with the right number, from greedy decoding with up to 384 new tokens, each trained run scored once at its best validation step. The files behind this section are in `results/`.
