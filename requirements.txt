@@ -1,5 +1,6 @@
-# Spec stack (the versions that ran the October pilot on a Kaggle T4)
-torch==2.11.0
+# Spec stack (the versions that ran the October pilot on a Kaggle T4). The pilot ran torch 2.11.0;
+# the pin is 2.13.0, the first release with the fix for CVE-2025-3000.
+torch==2.13.0
 transformers==5.16.1
 trl==1.16.0
 

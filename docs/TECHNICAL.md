@@ -26,7 +26,7 @@ Phase 1 covers the fixed data splits and chat prompts, the answer parser and rew
 
 ## Setup
 
-The stack is pinned to the versions that ran the October pilot, which are torch 2.11.0, transformers 5.16.1, and trl 1.16.0 on Python 3.13.
+The October pilot ran torch 2.11.0, transformers 5.16.1, and trl 1.16.0 on Python 3.13. `requirements.txt` pins those versions except torch, which it pins to 2.13.0, the first release with the fix for CVE-2025-3000.
 
 ```bash
 uv venv --python 3.13 .venv

@@ -46,8 +46,9 @@ CODE_MARKERS = ("train_grpo.py", "rewards.py", "evaluate.py", "data/splits.json"
 SEARCH_DEPTH = 6
 BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 SEED = 1
-# The spec pins torch 2.11.0 built for CUDA 12.8; this index serves that build.
-TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+# The spec pins torch 2.13.0; this index serves its CUDA 12.9 build. The pilot ran 2.11.0 built for
+# CUDA 12.8, and the CUDA 12.8 index stops at 2.11.0.
+TORCH_INDEX = "https://download.pytorch.org/whl/cu129"
 # Exit codes of train_grpo.py
 EXIT_OOM = 2
 EXIT_SANITY_FAIL = 4
